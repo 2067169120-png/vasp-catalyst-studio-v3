@@ -30,7 +30,7 @@
 | `README.md` | V4 当前产品总览、架构、能力和诚实边界 |
 | `使用说明.md` | 中文操作手册；默认 Web 与 legacy Tk 分开说明 |
 | `STRUCTURE.md` | 本文件 |
-| `CHANGELOG.md` | 发布历史与当前 Unreleased 条目；历史测试数不代表当前分支 |
+| `CHANGELOG.md` | 版本历史与对应的测试记录。各版本发布说明见 `docs/releases/` |
 | `CITATION.cff` | 引用元数据；`date-released` 只在真实 release 日期已知时填写 |
 | `pyproject.toml` | 包元数据、依赖、测试/lint 配置和 CLI 入口 |
 | `config.example.yaml` | 配置模板；真实凭据、内网地址和用户配置不入库 |

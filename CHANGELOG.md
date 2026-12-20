@@ -1,6 +1,10 @@
 # 更新日志 / Changelog
 
-## [Unreleased] — V4.0.0
+## v4.0.0 — 2026-12-20
+
+[正式发布页与校验值](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/tag/v4.0.0) · [中英文发布说明](docs/releases/v4.0.0.md)
+
+本版提供 Windows 单文件程序和 Python wheel。项目工作台覆盖 7 个一级区域、35 个语义路由，提供只读作业查询、批量准备、项目分析和报告版本管理。软件验收采用合成数据，真实 VASP 计算与实验结论需独立验证。
 
 ### 工作台重构
 
@@ -16,9 +20,13 @@
 
 ### 早期验证记录
 
-V4.0.0 尚未发布，`v4.0.0` 标签也尚未创建。本节汇总当前 Unreleased 工作树中已实现的工作。2026-08-13 已完成本地最终门禁：免缓存完整 pytest 为 **3658 passed、5 skipped**（330.80 秒；15 条 ASE/NumPy 上游弃用警告），全仓 Ruff、actionlint 和 23 个第一方 JavaScript 文件的 `node --check` 均通过；PyInstaller `--full` 单文件构建成功。最终 EXE 为 **113,586,017 bytes（108.32 MiB）**，SHA-256 为 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`。
+以下为开发期间的历史测试和构建记录。各段的二进制哈希仅对应当次构建，正式版以发布页的校验值为准。
 
-V4.0.0 is not released, and the `v4.0.0` tag has not been created. This section records implemented work in the current Unreleased tree. The final local gates ran on 2026-08-13: cache-free full pytest completed with **3658 passed and 5 skipped** (330.80 s; 15 upstream ASE/NumPy deprecation warnings); full-repository Ruff, actionlint, and `node --check` for 23 first-party JavaScript files passed; and the PyInstaller `--full` one-file build succeeded. The final EXE is **113,586,017 bytes (108.32 MiB)**, SHA-256 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`.
+2026-08-13 已完成本地最终门禁：免缓存完整 pytest 为 **3658 passed、5 skipped**（330.80 秒；15 条 ASE/NumPy 上游弃用警告），全仓 Ruff、actionlint 和 23 个第一方 JavaScript 文件的 `node --check` 均通过；PyInstaller `--full` 单文件构建成功。最终 EXE 为 **113,586,017 bytes（108.32 MiB）**，SHA-256 为 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`。
+
+The hashes below identify earlier development builds. Use the release page to verify the published files.
+
+The final local gates ran on 2026-08-13: cache-free full pytest completed with **3658 passed and 5 skipped** (330.80 s; 15 upstream ASE/NumPy deprecation warnings); full-repository Ruff, actionlint, and `node --check` for 23 first-party JavaScript files passed; and the PyInstaller `--full` one-file build succeeded. The final EXE is **113,586,017 bytes (108.32 MiB)**, SHA-256 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`.
 
 2026-08-15 在隔离 worktree 对下述严格指纹/复用变更重新执行了免缓存完整 pytest：
 **3693 passed、5 skipped**（226.23 秒；15 条 ASE/NumPy 上游弃用警告）；全仓 Ruff、
@@ -224,11 +232,7 @@ artifacts and `results/` research outputs.
   both `full` and `journey` exited 0 and reported `ok=true` and `frozen=true`; journey completed 10/10 phases with
   0 network attempts, 0 cluster operations, and passed restart persistence after service reconstruction, while
   preserving honest Analysis `unverified/blocked` and report `diagnostic/blocked` scientific states.
-- 推送后的具体提交仍须通过 GitHub-hosted 远端 CI，不能由本地门禁替代；5 个 skip 不等于功能通过。未执行真实远程集群
-  作业或真实科学/实验验证，因此 Unreleased 不能据此描述为科学有效或正式 release-ready。
-  The exact pushed commit must still pass GitHub-hosted CI, which is not replaced by local gates; the 5 skips are
-  not functionality passes. No real remote-cluster work or scientific/experimental validation was performed, so
-  Unreleased must not be described as scientifically validated or formally release-ready.
+- 2026-12-20，[工作台集成版本 1a12796](https://github.com/2067169120-png/vasp-catalyst-studio-v3/actions/runs/50578498235) 的 12 项 GitHub 检查通过。Windows 和 Ubuntu 均覆盖 Python 3.10、3.11、3.12。跳过的外部集成与真实集群计算不计入通过项。
 
 ## v3.3.0 — 2026-07-18 · 对齐 starpivot 体验四缺口:实时曲线 / 贴图识别 / 实耗核时 / VMD 场景补齐
 

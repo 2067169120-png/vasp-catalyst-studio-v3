@@ -4,6 +4,8 @@ VASP Catalyst Studio 4.0 是一个以项目为中心、证据驱动、可配置�
 
 The deterministic core runs locally and over user-configured SSH connections. External LLM use is optional, disabled by default, and outside the numerical decision chain.
 
+> **[下载 v4.0.0 正式版](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/tag/v4.0.0)** · [Windows 单文件程序](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/download/v4.0.0/VASP-Catalyst-Studio-v4.0.0-windows.exe) · [Python wheel](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/download/v4.0.0/vcstudio-4.0.0-py3-none-any.whl)
+>
 > 用户文档：[中文使用说明](使用说明.md) · [English user guide](docs/user-guide-en.md)
 >
 > 工程地图：[STRUCTURE.md](STRUCTURE.md) · 历史发布记录：[CHANGELOG.md](CHANGELOG.md)
@@ -55,7 +57,9 @@ The deterministic core runs locally and over user-configured SSH connections. Ex
 
 ## 启动
 
-Windows 打包版可直接启动 `dist\VASP Catalyst Studio.exe`。从源码启动默认 Web 工作台：
+从 [GitHub Releases](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/tag/v4.0.0) 下载并运行 `VASP-Catalyst-Studio-v4.0.0-windows.exe`。Windows 版需要 Microsoft Edge WebView2 Runtime。通过发布页对应的 `.sha256` 文件核对下载内容。自行打包的程序位于 `dist\VASP Catalyst Studio.exe`。
+
+从源码启动默认 Web 工作台时，在仓库根目录执行以下命令。
 
 ```powershell
 python -m pip install -e ".[gui,charts,mol,docs]"
@@ -202,36 +206,17 @@ LLM 可用于结果解读、论文方法段抽取和对话辅助。它不能修�
 ```powershell
 python -m pip install -e ".[dev,gui,charts,mol,docs]"
 python -m pip check
-python -m ruff check vcstudio tests packaging
+python -m ruff check vcstudio tests packaging tools
 python -m pytest -q -p no:cacheprovider --cov=vcstudio --cov-fail-under=60
 ```
 
 前端行为测试使用 Node.js。Windows 单文件打包另需 `packaging` 扩展，运行 `python packaging/build_exe.py --full`。构建后可执行 `--healthcheck` 的 `full` 和 `journey` 两种检查。具体步骤见[重构与验证指南](docs/workbench-refactor.md)。
 
-### 历史验证记录
+### 4.0.0 版本验证
 
-2026-08-13 的本地最终门禁已实际运行：免缓存完整 `python -m pytest` 为 **3658 passed、5 skipped**，330.80 秒内出现 **15 条 ASE/NumPy 上游弃用警告**；全仓 Ruff、actionlint 与 23 个第一方 JavaScript 文件的 `node --check` 均通过。PyInstaller `--full` 单文件构建成功，最终 EXE 为 **113,586,017 bytes（108.32 MiB）**，SHA-256 为 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`。
+[发布说明](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/tag/v4.0.0) 列出了下载文件与对应的 SHA-256。安装程序、测试日志和校验值须按同一版本核对。历史构建数据见 [更新日志](CHANGELOG.md)。
 
-2026-08-15 的严格科学指纹/复用变更在隔离 worktree 重新运行免缓存全量测试，结果为
-**3693 passed、5 skipped**（226.23 秒，15 条同类上游弃用警告）；全仓 Ruff、25 个第一方
-JavaScript 文件的 `node --check`、变更 Python 文件的 `py_compile` 与 `git diff --check`
-通过。本轮未重建 EXE、未重跑 actionlint，也未执行真实集群/VASP 作业；上段冻结二进制
-哈希仍仅对应 2026-08-13 产物。
-
-2026-08-21 的整合树再次完成最终本地门禁：免缓存全量 pytest 为
-**5191 passed、12 skipped**（670.53 秒；15 条上游弃用警告）；全仓 Ruff、30 个第一方
-JavaScript 文件的 `node --check`、`pip check` 与 `git diff --check` 通过。本机未安装
-actionlint，工作流静态检查仍等待推送后的远端 CI。`vcstudio-4.0.0` wheel 构建成功并包含
-52 个 Web 资源和中英文 locale。基于目录整理提交 `9bb6a0d` 的 `--full` 单文件 EXE 为
-**115,183,481 bytes（109.85 MiB）**，SHA-256 为
-`2bf048797fac3299732730e7699e31424d169039668729d1acea1f81f471b34b`。
-
-2026-08-21 冻结 EXE 内的 `full` 和 `journey` healthcheck 都以退出码 0 完成，并各自报告
-`ok=true`、`frozen=true`。`full` 为 6/6，`journey` 完成 10/10 个阶段，网络尝试为 0、
-集群操作为 0，且服务重建后的重启持久化检查通过。上述新增工作流也保留聚焦 Python
-合同测试和/或真实 Node 生产 IIFE 回归；冻结 journey 保持 `blocked`/`diagnostic` 科学状态的诚实边界。
-
-这些是本地软件门禁，不替代 GitHub-hosted 远端 CI；推送后的具体提交仍必须通过远端矩阵。`v4.0.0` 标签尚未创建，CHANGELOG 仍保持 Unreleased；12 个 skip 不等于对应功能通过。也未执行真实远程集群作业或真实科学/实验验证，不能从这些自动化检查、离线 journey 或 EXE 产物推断科学有效性或发布就绪。
+[4.0 工作台集成检查](https://github.com/2067169120-png/vasp-catalyst-studio-v3/actions/runs/50578498235) 包含 12 项检查。离线示例保留缺失证据和未收敛状态。用户仍需在自己的许可和集群环境下验证计算方法与科学结果。
 
 CI 矩阵覆盖 Ubuntu/Windows × Python 3.10、3.11、3.12。Windows package-smoke 会构建真实 EXE，并要求最终二进制的 `full` 与 `journey` 两个 profile 都成功后才上传 EXE 和 JSON 健康检查证据。
 

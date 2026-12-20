@@ -67,8 +67,10 @@ def test_version_single_source_of_truth():
         f"vcstudio.__version__={__version__!r} 不一致")
 
 
-def test_v4_identity_is_consistent_while_unreleased():
-    """V4 源码/CFF/UI 口径一致；未发布版本不得虚构发布日期。"""
+def test_v4_release_identity_is_consistent():
+    """核对已发布版本的包元数据、引用日期、变更记录、界面及安装说明。"""
+    from datetime import date
+
     import yaml
 
     from vcstudio import __version__
@@ -77,7 +79,9 @@ def test_v4_identity_is_consistent_while_unreleased():
 
     cff = yaml.safe_load(_read('CITATION.cff'))
     assert str(cff['version']) == __version__
-    assert 'date-released' not in cff
+    released = cff['date-released']
+    assert isinstance(released, date)
+    assert '"Development Status :: 5 - Production/Stable"' in _read('pyproject.toml')
 
     zh = json.loads(_read('vcstudio', 'shared', 'locales', 'zh.json'))
     en = json.loads(_read('vcstudio', 'shared', 'locales', 'en.json'))
@@ -89,9 +93,17 @@ def test_v4_identity_is_consistent_while_unreleased():
     )
 
     changelog = _read('CHANGELOG.md')
-    unreleased = '## [Unreleased] — V4.0.0'
-    assert changelog.count(unreleased) == 1
-    assert changelog.index(unreleased) < changelog.index('## v3.3.0')
+    tag = f'v{__version__}'
+    heading = f'## {tag} — {released.isoformat()}'
+    assert changelog.count(heading) == 1
+    assert changelog.index(heading) < changelog.index('## v3.3.0')
+    assert f'[Unreleased] — {tag.upper()}' not in changelog
+    notes = _read('docs', 'releases', f'{tag}.md')
+    for name in (f'VASP-Catalyst-Studio-{tag}-windows.exe',
+                 f'vcstudio-{__version__}-py3-none-any.whl'):
+        assert name in notes
+    for path in (('README.md',), ('使用说明.md',), ('docs', 'user-guide-en.md')):
+        assert f'/releases/tag/{tag}' in _read(*path)
 
 
 def test_contributing_covers_tests_and_issues():

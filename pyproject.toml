@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
@@ -44,6 +44,8 @@ dev = ["pytest>=7", "pytest-cov>=4", "ruff>=0.4", "ase>=3.22"]
 
 [project.urls]
 Repository = "https://github.com/2067169120-png/vasp-catalyst-studio-v3"
+Releases = "https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases"
+Changelog = "https://github.com/2067169120-png/vasp-catalyst-studio-v3/blob/master/CHANGELOG.md"
 
 [project.scripts]
 vcs = "vcstudio.cli.main:main"

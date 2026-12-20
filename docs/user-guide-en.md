@@ -16,13 +16,20 @@ It does not treat automation as scientific approval. Missing evidence remains `u
 
 ### Packaged Windows application
 
-Launch:
+Download [VASP-Catalyst-Studio-v4.0.0-windows.exe](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/download/v4.0.0/VASP-Catalyst-Studio-v4.0.0-windows.exe) from the [v4.0.0 release](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/tag/v4.0.0). The Windows application requires Microsoft Edge WebView2 Runtime. A separate Python installation is unnecessary.
 
-```text
-dist\VASP Catalyst Studio.exe
+In PowerShell, run the following command in the download directory and compare the result with the [published checksum](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/download/v4.0.0/VASP-Catalyst-Studio-v4.0.0-windows.exe.sha256). Open the executable after the hashes match.
+
+```powershell
+Get-FileHash .\VASP-Catalyst-Studio-v4.0.0-windows.exe -Algorithm SHA256
 ```
 
-The packaged application opens the current Web workbench. It requires the Microsoft Edge WebView2 Evergreen Runtime.
+With Python 3.10 or later, you can install the [wheel](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/download/v4.0.0/vcstudio-4.0.0-py3-none-any.whl) from the same release.
+
+```powershell
+python -m pip install "./vcstudio-4.0.0-py3-none-any.whl[gui,charts,mol,docs]"
+vcs gui
+```
 
 ### Source installation
 
@@ -327,32 +334,7 @@ Run:
 python -m pytest
 ```
 
-The final local gates were actually run on 2026-08-13: cache-free full `python -m pytest` completed with **3658 passed and 5 skipped**, plus **15 upstream ASE/NumPy deprecation warnings**, in 330.80 s; full-repository Ruff and actionlint passed; and `node --check` passed for 23 first-party JavaScript files. The PyInstaller `--full` one-file build succeeded. The final EXE is **113,586,017 bytes (108.32 MiB)** with SHA-256 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`.
-
-The strict scientific-fingerprint/reuse change was revalidated in an isolated worktree on
-2026-08-15. Cache-free full pytest completed with **3693 passed and 5 skipped** in 226.23 seconds,
-with 15 upstream ASE/NumPy deprecation warnings. Full-repository Ruff, `node --check` for 25
-first-party JavaScript files, `py_compile` for the changed Python files, and `git diff --check`
-passed. This run did not rebuild the executable, rerun actionlint, or execute a real cluster/VASP
-job; the frozen binary hash above remains evidence only for the 2026-08-13 artifact.
-
-On 2026-08-21 the integrated tree completed the final local gates again: cache-free full pytest passed
-with **5191 passed and 12 skipped** in 670.53 seconds, with 15 upstream warnings; full-repository Ruff,
-`node --check` for 30 first-party JavaScript files, `pip check`, and `git diff --check` passed. Actionlint
-was not installed locally and remains a hosted-CI gate. The `vcstudio-4.0.0` wheel contains 52 Web assets
-and both locales. The PyInstaller `--full` EXE built from repository-layout commit `9bb6a0d` is
-**115,183,481 bytes (109.85 MiB)** with SHA-256
-`2bf048797fac3299732730e7699e31424d169039668729d1acea1f81f471b34b`.
-
-Inside that 2026-08-21 frozen EXE, both `full` and `journey` healthchecks exited 0 and each reported
-`ok=true` and `frozen=true`. The `full` profile passed 6/6 checks; `journey` completed all 10/10 phases,
-recorded 0 network attempts and 0 cluster operations, and passed the restart-persistence check after service
-reconstruction. Project lifecycle, the Jobs state machine, Analysis source/capability handling, report insights,
-Resume Center, resource forecasting, laboratory policies, and next-calculation governance also retain focused
-Python and/or executable-Node production-script regressions; the frozen journey preserves honest
-`blocked`/`diagnostic` scientific states.
-
-These are local software gates, not a substitute for GitHub-hosted remote CI; the exact pushed commit must still pass the hosted matrix. The `v4.0.0` tag has not been created and the changelog remains Unreleased; the 12 skips are not functionality passes. No real remote-cluster work or real scientific/experimental validation was performed, so automated checks, the offline journey, and the EXE artifact do not establish scientific validity or release readiness.
+Use the [v4.0.0 release](https://github.com/2067169120-png/vasp-catalyst-studio-v3/releases/tag/v4.0.0) to verify the current downloads. The [changelog](../CHANGELOG.md) records results for earlier builds. Offline checks cover software behavior. Real research requires validation against your calculations and experimental or reference data.
 
 CI covers Ubuntu and Windows on Python 3.10, 3.11, and 3.12. Windows package-smoke is configured to build the real single-file EXE and run both `full` and `journey` inside that final binary. Journey uses an isolated HOME/config, real Api/ReportService, minimal offline jobs, a real Analysis preview, a diagnostic HTML report, and service reconstruction followed by persistence checks.
 

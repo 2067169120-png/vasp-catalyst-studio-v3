@@ -90,3 +90,24 @@ def test_release_validates_identity_and_provenance_before_upload():
     assert "Invoke-FrozenHealthcheck 'journey'" in text[gate:upload]
     assert 'Wait-Process -Timeout 300' in text[gate:upload]
     assert "'bridge-journey'" in text[gate:upload]
+
+
+def test_stable_release_builds_and_checks_both_downloads_before_publishing():
+    workflow = yaml.safe_load(_read(RELEASE))
+    steps = workflow['jobs']['windows-exe']['steps']
+    publish, = [step for step in steps if step.get('name') == 'Upload to Release']
+    options = publish['with']
+    assert str(options['draft']).lower() == 'false'
+    assert str(options['prerelease']).lower() == 'false'
+    assert str(options['make_latest']).lower() == 'true'
+    assert options['fail_on_unmatched_files'] is True
+    assert options['body_path'] == 'dist/release-notes.md'
+    assert set(options['files'].split()) == {
+        'dist/VASP-Catalyst-Studio-*.exe', 'dist/VASP-Catalyst-Studio-*.exe.sha256',
+        'dist/vcstudio-*.whl', 'dist/vcstudio-*.whl.sha256',
+    }
+    preparation = '\n'.join(step.get('run', '') for step in steps[:steps.index(publish)])
+    assert 'pip wheel --no-deps' in preparation
+    assert 'python -X utf8 tools/prepare_release.py' in preparation
+    assert preparation.index("Invoke-FrozenHealthcheck 'journey'") < preparation.index(
+        'python -X utf8 tools/prepare_release.py')
