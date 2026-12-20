@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol, runtime_checkable
 
+from vcstudio.shared.digests import sha256_file as _sha256_file
 from vcstudio.shared.credential_classifier import (
     contains_local_path,
     is_sensitive_key,
@@ -99,14 +100,6 @@ def _canonical_bytes(value: Any) -> bytes:
 
 def _sha256_json(value: Any) -> str:
     return hashlib.sha256(_canonical_bytes(value)).hexdigest()
-
-
-def _sha256_file(path: os.PathLike[str] | str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _atomic_json_file(path: Path, value: Mapping[str, Any]) -> None:
@@ -424,14 +417,57 @@ def _validate_history(value: Any, project_id: str) -> dict[str, Any]:
     return payload
 
 
-def _read_history(path: Path, project_id: str) -> dict[str, Any]:
+def _inherited_history(
+    path: Path, value: Mapping[str, Any], project_id: str, context: Mapping[str, Any],
+) -> bool:
+    """Recognize only a legacy remint with its exact source marker and index."""
+    project = context.get("project") or {}
+    owner = str(value.get("project_id") or "")
+    marker = project.get("autopilot_report") or {}
+    uid = str(project.get("project_uuid") or "")
+    root = path.parent.parent.parent
+    if (
+        not re.fullmatch(r"[0-9a-f]{32}", uid) or project_id != f"project-{uid}"
+        or not str(project.get("remote_namespace") or "").endswith("-" + uid)
+        or not re.fullmatch(r"project-[a-f0-9]{32}|registry-[a-f0-9]{24}", owner)
+        or not isinstance(marker, Mapping) or marker.get("workspace_project_id") != owner
+        or Path(context["project_path"]).resolve() not in {root, root / "project.yaml"}
+        or path.resolve() != path or path.is_symlink()
+    ):
+        return False
+    prior = _validate_history(value, owner)
+    revision = marker.get("revision") or {}
+    lineage = prior["reports"].get(revision.get("report_id")) or {}
+    return any(
+        entry.get("artifact_status") == "ready"
+        and entry.get("manifest") == marker.get("manifest")
+        and entry["manifest_sha256"] == (marker.get("sha256") or {}).get("manifest")
+        and _revision_matches_entry(revision, entry)
+        for entry in lineage.get("revisions") or ()
+    )
+
+
+def _read_history(
+    path: Path, project_id: str, *, context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return _load_history_index(path, project_id, context)[0]
+
+
+def _load_history_index(
+    path: Path, project_id: str, context: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Return the current history and a separate CAS digest for a legacy copy."""
     if not path.is_file():
-        return _empty_history(project_id)
+        return _empty_history(project_id), None
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        value = json.loads(raw.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001 - a corrupt audit index must fail closed
         raise RuntimeError(f"cannot read report history: {exc}") from exc
-    return _validate_history(value, project_id)
+    if (context and isinstance(value, Mapping) and value.get("project_id") != project_id
+            and _inherited_history(path, value, project_id, context)):
+        return _empty_history(project_id), hashlib.sha256(raw).hexdigest()
+    return _validate_history(value, project_id), None
 
 
 def _lineage_id(project_id: str, spec: Mapping[str, Any]) -> str:
@@ -1111,7 +1147,10 @@ def _marker_matches_revision(status: Any, entry: Mapping[str, Any]) -> bool:
         or status.get("artifact_status") != "ready"
     ):
         return False
-    revision = status.get("revision")
+    return _revision_matches_entry(status.get("revision"), entry)
+
+
+def _revision_matches_entry(revision: Any, entry: Mapping[str, Any]) -> bool:
     if not isinstance(revision, Mapping):
         return False
     for field in (
@@ -1379,6 +1418,8 @@ class ReportService:
         self,
         entry: Mapping[str, Any],
         lineage: Mapping[str, Any],
+        *,
+        project_id: str,
     ) -> Mapping[str, Any]:
         """Prove a history entry against its bundle and host science contract."""
 
@@ -1388,7 +1429,11 @@ class ReportService:
         )
         if not callable(validator):
             raise RuntimeError("report history host validator is unavailable")
-        audit = validator(copy.deepcopy(dict(entry)))
+        # The history's owner comes from the resolved request, never an entry
+        # or a contract copied from a different project.
+        candidate = copy.deepcopy(dict(entry))
+        candidate["_audit_project_id"] = project_id
+        audit = validator(candidate)
         if not isinstance(audit, Mapping):
             raise RuntimeError(
                 "report history host validator returned an invalid result"
@@ -1447,7 +1492,7 @@ class ReportService:
                 if not _marker_matches_revision(marker_status, intended_entry):
                     continue
                 try:
-                    self._audit_history_entry(intended_entry, lineage)
+                    self._audit_history_entry(intended_entry, lineage, project_id=project_id)
                 except Exception:  # noqa: BLE001 - corrupt recovery evidence stays stale
                     continue
                 if current_entry.get("artifact_status") != "ready":
@@ -1480,6 +1525,7 @@ class ReportService:
         report_id: str,
         *,
         project_path: str | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> tuple[int, str | None]:
         history_path, lock_path = _history_paths(project_root)
         # A first preview is observational: do not create .vcstudio/history or
@@ -1488,7 +1534,7 @@ class ReportService:
         if not history_path.is_file():
             return 0, None
         with _exclusive_file_lock(lock_path):
-            history = _read_history(history_path, project_id)
+            history = _read_history(history_path, project_id, context=context)
             if project_path:
                 marker_status = self._host._proj_report_status_for_path(project_path)
                 history = self._reconcile_history_locked(
@@ -1549,6 +1595,7 @@ class ReportService:
             context["project_id"],
             report_id,
             project_path=context["project_path"],
+            context=context,
         )
         temp_root = tempfile.mkdtemp(
             prefix="vcstudio-report-preview-", dir=self._temp_root
@@ -1801,6 +1848,21 @@ class ReportService:
             raise ValueError("preview is missing or expired; refresh the preview")
         return record
 
+    def _preview_inputs_current(self, path: str, record: _PreviewRecord) -> bool:
+        """Replay the exact selector both before and after acquiring the history lock."""
+        try:
+            current = self._host._report_workbench_current_state(
+                path, record.build.get("report_spec"))
+        except (ValueError, LookupError):
+            # A vanished or newly ambiguous member invalidates the preview
+            # just as surely as a changed digest. Never reuse its old verdict.
+            return False
+        return (
+            current.get("project_id") == record.project_id
+            and current.get("scientific_fingerprint") == record.build["scientific_fingerprint"]
+            and (record.build["report_kind"] != "final" or current.get("eligible_final") is True)
+        )
+
     def publish(
         self,
         path: str,
@@ -1829,13 +1891,7 @@ class ReportService:
                 raise ValueError(
                     "preview belongs to a different physical project instance"
                 )
-            current = self._host._report_workbench_current_state(
-                context["project_path"], record.build.get("report_spec"))
-            if current.get("project_id") != record.project_id:
-                raise RuntimeError("project identity changed after preview")
-            if current.get("scientific_fingerprint") != record.build.get(
-                "scientific_fingerprint"
-            ):
+            if not self._preview_inputs_current(context["project_path"], record):
                 stale = self._stale_preview(
                     record, "项目科学输入已在预览后变化，请刷新预览"
                 )
@@ -1851,7 +1907,8 @@ class ReportService:
 
             history_path, lock_path = _history_paths(record.project_root)
             with _exclusive_file_lock(lock_path):
-                history = _read_history(history_path, record.project_id)
+                history, inherited_sha256 = _load_history_index(
+                    history_path, record.project_id, context)
                 marker_status = self._host._proj_report_status_for_path(
                     context["project_path"]
                 )
@@ -1875,11 +1932,7 @@ class ReportService:
                         record, latest_sequence, latest_manifest
                     )
                     return _public_publish_result(conflict) if public else conflict
-                current = self._host._report_workbench_current_state(
-                    context["project_path"], record.build.get("report_spec"))
-                if current.get("scientific_fingerprint") != record.build.get(
-                    "scientific_fingerprint"
-                ):
+                if not self._preview_inputs_current(context["project_path"], record):
                     stale = self._stale_preview(
                         record, "项目科学输入已在发布锁等待期间变化，请刷新预览"
                     )
@@ -1994,6 +2047,16 @@ class ReportService:
                 history["reports"][record.report_id] = lineage
                 history["generation"] += 1
                 try:
+                    if inherited_sha256:
+                        # Only a successful render may detach the prior index.
+                        # Keep its bytes and old journals intact. Revision IDs
+                        # include the project identity, so no journal is reused.
+                        if _sha256_file(history_path) != inherited_sha256:
+                            raise RuntimeError("inherited report history changed during publish")
+                        prior = history_path.with_name(f"history-prior-{uuid.uuid4().hex}.json")
+                        if os.path.lexists(prior):
+                            raise RuntimeError("prior report history destination is occupied")
+                        history_path.rename(prior)
                     _atomic_json(history_path, history)
                 except Exception as exc:  # noqa: BLE001 - keep rendered evidence
                     return self._generated_unrecorded_result(
@@ -2086,6 +2149,9 @@ class ReportService:
                     result["stale_input"] = (
                         exc.__class__.__name__ == "_ReportInputChanged"
                     )
+                    if result["stale_input"]:
+                        result.update(publication_gate_status="blocked",
+                                      desired_report_kind=None, gate_reason=str(exc))
                     result["journal_recorded"] = journal_error is None
                     if journal_error is not None:
                         result["journal_error"] = str(journal_error)
@@ -2200,12 +2266,9 @@ class ReportService:
             "scientific_qualification": record.build["contracts"][
                 "scientific_qualification"
             ],
-            "publication_gate_status": (
-                "eligible" if record.build["eligible_final"] else "blocked"
-            ),
-            "desired_report_kind": (
-                "final" if record.build["eligible_final"] else "diagnostic"
-            ),
+            "publication_gate_status": "blocked",
+            "desired_report_kind": None,
+            "gate_reason": reason,
             "stale_preview": True,
             "files": {},
             "error": reason,
@@ -2347,7 +2410,7 @@ class ReportService:
             history_path, lock_path = _history_paths(context["project_root"])
             if history_path.is_file():
                 with _exclusive_file_lock(lock_path):
-                    history = _read_history(history_path, context["project_id"])
+                    history = _read_history(history_path, context["project_id"], context=context)
                     marker_status = self._host._proj_report_status_for_path(
                         context["project_path"]
                     )
@@ -2390,7 +2453,7 @@ class ReportService:
             history_path, lock_path = _history_paths(context["project_root"])
             if history_path.is_file():
                 with _exclusive_file_lock(lock_path):
-                    history = _read_history(history_path, context["project_id"])
+                    history = _read_history(history_path, context["project_id"], context=context)
                     try:
                         marker_status = self._host._proj_report_status_for_path(
                             context["project_path"]
@@ -2452,7 +2515,7 @@ class ReportService:
                 current = False
                 audit_error: str | None = None
                 try:
-                    self._audit_history_entry(entry, lineage)
+                    self._audit_history_entry(entry, lineage, project_id=history["project_id"])
                     current = True
                 except Exception as exc:  # noqa: BLE001 - one bad bundle is stale
                     audit_error = str(exc)

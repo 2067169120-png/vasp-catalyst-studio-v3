@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from html.parser import HTMLParser
 from pathlib import Path
 
 BASE_LANG = 'zh'                                    # 基准语言(键的权威来源 + 回落兜底)
@@ -176,31 +177,41 @@ def reset_runtime_state() -> None:
     _ACTIVE_LANG = DEFAULT_LANG
 
 
+class _InterfaceText(HTMLParser):
+    """按文档顺序提取可见文字与可访问名称，排除脚本、注释和样式。"""
+
+    _attributes = frozenset({'placeholder', 'title', 'aria-label', 'aria-description', 'alt'})
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found = {}
+        self._skip = False
+
+    def _collect(self, text):
+        value = (text or '').strip()
+        if value and _CJK_RE.search(value):
+            self.found.setdefault(value, None)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('style', 'script'):
+            self._skip = True
+        elif not self._skip:
+            for name, value in attrs:
+                if name in self._attributes:
+                    self._collect(value)
+
+    def handle_endtag(self, tag):
+        if tag in ('style', 'script'):
+            self._skip = False
+
+    def handle_data(self, data):
+        if not self._skip:
+            self._collect(data)
+
+
 def scan_html_strings(html_text: str) -> list:
-    """粗提 HTML 中需要本地化的中文文本与可访问属性。
-
-    This deliberately remains a lightweight scanner rather than an HTML
-    rewriter.  It covers visible text plus the attributes that form control
-    names/help in the accessibility tree, so translation coverage tests do not
-    overlook an English-looking screen reader surface.
-    """
-    found: list = []
-    seen: set = set()
-
-    def _push(s: str) -> None:
-        s = (s or '').strip()
-        if s and _CJK_RE.search(s) and s not in seen:
-            seen.add(s)
-            found.append(s)
-
-    for m in re.finditer(r'>([^<>]+)<', html_text or ''):
-        _push(m.group(1))
-    translated_attributes = (
-        'placeholder', 'title', 'aria-label', 'aria-description', 'alt',
-    )
-    attr_pattern = '|'.join(re.escape(item) for item in translated_attributes)
-    for match in re.finditer(
-            rf'(?:{attr_pattern})\s*=\s*(["\'])(.*?)\1',
-            html_text or '', flags=re.IGNORECASE | re.DOTALL):
-        _push(match.group(2))
-    return found
+    """提取需要本地化的中文界面文本，顺序去重。"""
+    parser = _InterfaceText()
+    parser.feed(html_text or '')
+    parser.close()
+    return list(parser.found)

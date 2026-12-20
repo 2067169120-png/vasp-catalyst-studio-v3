@@ -25,12 +25,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from vcstudio.shared.digests import sha256_file as _sha256_file
 from vcstudio import __version__
 from vcstudio.project.report_service import (
     _exclusive_file_lock,
     _history_paths,
     _read_history,
-    _validated_history_bundle,
 )
 from vcstudio.shared.credential_classifier import (
     contains_local_path,
@@ -109,14 +109,6 @@ def _bounded_utf8_bytes(value: str, maximum: int) -> bytes:
 
 def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
-
-
-def _sha256_file(path: str | os.PathLike[str]) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _is_path_or_secret(value: str) -> bool:
@@ -206,17 +198,7 @@ def load_frozen_revision(service: Any, path: str, revision_id: str) -> FrozenRev
             raise LookupError("revision_id is not present in authoritative report history")
         entry, lineage = selected
         try:
-            _validated_history_bundle(entry, lineage)
-            audit = service._host._report_workbench_validate_history_entry(
-                copy.deepcopy(entry))
-            if not isinstance(audit, Mapping) or audit.get("ok") is not True:
-                raise RuntimeError(
-                    str((audit or {}).get("error") or "revision bundle audit failed"))
-            if audit.get("current") is not True:
-                raise RuntimeError("revision bundle is stale")
-            for field in ("scientific_status", "scientific_qualification"):
-                if str(audit.get(field) or "") != str(entry.get(field) or ""):
-                    raise RuntimeError(f"revision {field} binding mismatch")
+            service._audit_history_entry(entry, lineage, project_id=context["project_id"])
         except Exception as exc:
             raise StaleRevisionError(str(exc)) from exc
 
@@ -325,6 +307,29 @@ def _figure_records(bundle: FrozenRevision) -> list[dict[str, Any]]:
     return sorted(records, key=lambda item: str(item.get("id")))
 
 
+def _scientific_numbers(bundle: FrozenRevision) -> dict[str, int | float]:
+    """Join adsorption evidence by opaque configuration ID, never by table position."""
+    # Renderers format energies as locale/precision-dependent strings. Their
+    # authoritative numbers live in the validated frozen snapshot.
+    values = _flatten_numeric({k: v for k, v in bundle.model.items() if k != "revision"})
+    payload = bundle.snapshot.get("payload") or {}
+    summary = payload.get("adsorption_summary") or {}
+    seen = set()
+    for row in summary.get("rows") or ():
+        identifier = str(row.get("configuration_id") or row.get("job_id") or "")
+        if not identifier:  # Older rows with no stable identity cannot be paired.
+            continue
+        if (not _TOKEN.fullmatch(identifier) or _is_path_or_secret(identifier)
+                or identifier in seen):
+            raise StaleRevisionError("configuration identity is invalid or ambiguous")
+        seen.add(identifier)
+        values.update(_flatten_numeric(
+            {key: row.get(key) for key in ("e_config", "e_slab", "e_ref", "delta_e", "dd_e")},
+            f"configuration[{identifier}]",
+        ))
+    return values
+
+
 def scientific_diff(service: Any, path: str, left_revision_id: str,
                     right_revision_id: str) -> dict[str, Any]:
     if str(left_revision_id) == str(right_revision_id):
@@ -333,8 +338,8 @@ def scientific_diff(service: Any, path: str, left_revision_id: str,
     right = load_frozen_revision(service, path, right_revision_id)
     if left.project_id != right.project_id:
         raise RuntimeError("revisions are bound to different projects")
-    numeric_left = _flatten_numeric(left.model)
-    numeric_right = _flatten_numeric(right.model)
+    numeric_left = _scientific_numbers(left)
+    numeric_right = _scientific_numbers(right)
     figures_left = {str(item["id"]): item for item in _figure_records(left)}
     figures_right = {str(item["id"]): item for item in _figure_records(right)}
     methods_left = _method_matrix(left)

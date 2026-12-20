@@ -1770,8 +1770,139 @@
     return request;
   }
 
+  // The registry is a local navigator. Never put its filters in an analysis spec.
+  let registryUI = null;
+
+  function searchText(value) {
+    return String(value).normalize('NFKC').toLowerCase().replace(/[-_]+/g, ' ');
+  }
+
+  function filterRegistry() {
+    const { entries, search, availability, count, clear, current } = registryUI;
+    const words = searchText(search.value).split(/\s+/).filter(Boolean);
+    const mode = availability.value;
+    let shown = 0; let available = 0;
+    current.hidden = true;
+    const en = VCS.i18n && VCS.i18n.lang === 'en';
+    entries.forEach(({ item, record, activatable, text, visibleText, keys, match }) => {
+      item.hidden = (mode === 'available' && !activatable) || (mode === 'blocked' && activatable) ||
+        !words.every(word => text.includes(word));
+      if (!item.hidden) {
+        shown += 1;
+        if (activatable) available += 1;
+        const extra = words.filter(word => !visibleText.includes(word))
+          .map(word => keys.find(key => searchText(key).includes(word))).filter(Boolean);
+        match.hidden = !extra.length;
+        match.textContent = [...new Set(extra)].join(' · ');
+      } else if (record.id === State.analysisId) {
+        current.hidden = false;
+        current.textContent = tr('analysis.navigation.reveal',
+          en ? 'Show current · {name}' : '显示当前分析 · {name}', { name: localized(record, 'label', record.id) });
+      }
+    });
+    clear.disabled = !search.value && !mode;
+    count.textContent = !State.catalog ? '' : shown
+      ? tr('analysis.navigation.count', en ? '{shown}/{total} · {available} available' : '{shown}/{total} 项 · {available} 项可用',
+        { shown, total: entries.length, available })
+      : tr('analysis.navigation.empty', en ? 'No matches. Try clearing the filters.' : '没有匹配项，请尝试清除筛选。');
+  }
+
+  function wireRegistryNavigation(list) {
+    if (!list.parentElement || registryUI) return;
+    const tools = document.createElement('div'); tools.className = 'aw-registry-tools';
+    tools.setAttribute('role', 'search'); tools.setAttribute('aria-labelledby', 'aw-nav-title');
+    const search = document.createElement('input'); search.id = 'aw-registry-search';
+    search.type = 'search'; search.autocomplete = 'off'; search.className = 'ipt';
+    const availability = document.createElement('select'); availability.id = 'aw-registry-status';
+    availability.className = 'ipt';
+    const all = appendOption(availability, '', '');
+    const ready = appendOption(availability, 'available', '');
+    const blocked = appendOption(availability, 'blocked', '');
+    const count = document.createElement('span'); count.id = 'aw-registry-count';
+    count.setAttribute('role', 'status'); count.setAttribute('aria-live', 'polite');
+    count.setAttribute('aria-atomic', 'true');
+    function button(id, target) {
+      const node = document.createElement('button'); node.type = 'button';
+      node.id = id; node.className = 'btn'; node.setAttribute('aria-controls', target);
+      return node;
+    }
+    const clear = button('aw-registry-clear', list.id);
+    const current = button('aw-registry-current', list.id);
+    const jump = button('aw-jump-results', 'aw-table-scroll');
+    const back = button('aw-back-search', search.id);
+    const table = $('aw-table-scroll'); const denominator = $('aw-denominator');
+    const bar = document.createElement('div'); bar.className = 'aw-result-nav';
+    const title = document.createElement('strong');
+    bar.append(title, back);
+    if (denominator && denominator.parentElement) denominator.parentElement.insertBefore(bar, denominator);
+    [search, availability].forEach(node => node.setAttribute('aria-controls', list.id));
+    tools.append(search, availability, clear, count, jump, current);
+    list.parentElement.insertBefore(tools, list);
+    registryUI = { search, availability, all, ready, blocked, clear, count, current,
+      jump, back, bar, title, entries: [] };
+
+    function update() { filterRegistry(); list.scrollTop = 0; }
+    function reset() {
+      search.value = ''; availability.value = ''; update(); search.focus();
+    }
+    search.addEventListener('input', update);
+    availability.addEventListener('change', update);
+    clear.addEventListener('click', reset);
+    current.addEventListener('click', () => {
+      search.value = ''; availability.value = ''; update();
+      const selected = registryUI.entries.find(entry => entry.record.id === State.analysisId);
+      (selected ? selected.target : search).focus();
+    });
+    jump.addEventListener('click', () => {
+      if (!table || !State.view) return;
+      table.focus();
+      if (bar.scrollIntoView) bar.scrollIntoView({ block: 'start' });
+    });
+    back.addEventListener('click', () => search.focus());
+    function navigate(event) {
+      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const fromSearch = event.target === search;
+      if (event.key === 'Escape') {
+        event.preventDefault(); reset(); return;
+      }
+      const down = event.key === 'ArrowDown' || (fromSearch && event.key === 'Enter');
+      if (!down && event.key !== 'ArrowUp') return;
+      const visible = registryUI.entries.filter(entry => !entry.item.hidden);
+      if (!visible.length) return;
+      event.preventDefault();
+      const index = visible.findIndex(entry => entry.target === event.target);
+      const next = fromSearch ? (down ? 0 : visible.length - 1) : index + (down ? 1 : -1);
+      if (next < 0) search.focus();
+      else if (visible[next]) visible[next].target.focus();
+    }
+    search.addEventListener('keydown', navigate);
+    list.addEventListener('keydown', navigate);
+    updateRegistryNavigation();
+  }
+
+  function updateRegistryNavigation() {
+    const { search, availability, all, ready, blocked, clear, jump, back, bar, title } = registryUI;
+    const en = VCS.i18n && VCS.i18n.lang === 'en';
+    search.setAttribute('aria-label', tr('analysis.navigation.search', en ? 'Find analyses' : '查找分析'));
+    search.placeholder = tr('analysis.navigation.hint', en ? 'Name, task or evidence' : '名称、任务或证据');
+    availability.setAttribute('aria-label', tr('analysis.navigation.status', en ? 'Availability' : '可用性'));
+    all.textContent = tr('analysis.navigation.all', en ? 'All analyses' : '全部分析');
+    ready.textContent = tr('analysis.navigation.available', en ? 'Available' : '可用');
+    blocked.textContent = tr('analysis.navigation.blocked', en ? 'Cannot open' : '暂不可用');
+    clear.textContent = tr('analysis.navigation.clear', en ? 'Clear' : '清除');
+    jump.textContent = tr('analysis.navigation.results', en ? 'Results' : '查看结果');
+    back.textContent = tr('analysis.navigation.back', en ? 'Back to search' : '返回查找');
+    jump.disabled = !State.view; bar.hidden = !State.view;
+    title.textContent = localized(analysisRecord(), 'label', State.analysisId);
+    filterRegistry();
+  }
+
   function renderRegistry() {
-    const list = $('aw-registry'); if (!list) return; list.innerHTML = '';
+    const list = $('aw-registry'); if (!list) return;
+    const focused = registryUI && registryUI.entries.find(entry => entry.target === document.activeElement);
+    const scrollTop = list.scrollTop;
+    clearNode(list);
+    if (registryUI) registryUI.entries = [];
     const favorites = new Set(plain(State.preferences).favorites || []);
     const records = [...(plain(State.catalog).analyses || [])].sort((left, right) =>
       Number(favorites.has(right.id)) - Number(favorites.has(left.id)));
@@ -1799,10 +1930,30 @@
       const action = document.createElement('small'); action.className = 'aw-next-action';
       const actionKey = CAPABILITY_ACTION_KEYS[capabilityStatus] || CAPABILITY_ACTION_KEYS.unavailable;
       action.textContent = tr(actionKey, String(record.next_action || ''));
-      button.setAttribute('aria-describedby', desc.id);
+      status.id = desc.id + '-status'; action.id = desc.id + '-action';
+      button.setAttribute('aria-describedby', [status.id, desc.id, action.id].join(' '));
       button.append(title, status, desc, action); item.appendChild(button); list.appendChild(item);
+      if (registryUI) {
+        // An unavailable card can be inspected with the arrow keys, never activated.
+        if (button.disabled) item.tabIndex = -1;
+        const match = document.createElement('code'); match.className = 'aw-registry-match';
+        match.id = desc.id + '-match'; button.appendChild(match);
+        button.setAttribute('aria-describedby', button.getAttribute('aria-describedby') + ' ' + match.id);
+        const visibleText = searchText([label, desc.textContent, status.textContent, action.textContent].join(' '));
+        const keys = [record.task_keys, record.evidence, record.outputs, record.id, record.category,
+          record.label_zh, record.label_en].flat().filter(key => typeof key === 'string');
+        const text = searchText([visibleText, ...keys, record.description_zh, record.description_en].join(' '));
+        registryUI.entries.push({ item, record, activatable, text, visibleText, keys, match,
+          target: button.disabled ? item : button });
+      }
     });
-    list.setAttribute('aria-busy', State.busy || !State.catalog ? 'true' : 'false');
+    list.setAttribute('aria-busy', State.busy ? 'true' : 'false');
+    if (registryUI) {
+      updateRegistryNavigation();
+      list.scrollTop = scrollTop;
+      const previous = focused && registryUI.entries.find(entry => entry.record.id === focused.record.id);
+      if (previous && !previous.item.hidden) previous.target.focus({ preventScroll: true });
+    }
   }
 
   function renderTemplates() {
@@ -1843,7 +1994,8 @@
     return selected;
   }
 
-  function renderBaselineOptions(selectedIds, selectedBaseline) {
+  function renderBaselineOptions(selectedIds, selectedBaseline,
+                                 labels = VCS.workspace?.projectLabels?.(State.projects)) {
     const baseline = $('aw-baseline'); if (!baseline) return;
     const selected = new Set((selectedIds || []).map(safeId));
     baseline.innerHTML = '';
@@ -1852,7 +2004,9 @@
     State.projects.forEach(project => {
       const id = projectIdentity(project); if (!id || !selected.has(id)) return;
       const option = document.createElement('option'); option.value = id;
-      option.textContent = String(project.name || id); baseline.appendChild(option);
+      option.setAttribute('data-i18n-raw', '');
+      option.textContent = labels?.get(id) || String(project.name || id);
+      baseline.appendChild(option);
     });
     const wanted = safeId(selectedBaseline);
     baseline.value = wanted && selected.has(wanted) ? wanted : '';
@@ -1861,14 +2015,17 @@
   function renderProjects() {
     const select = $('aw-projects'); const baseline = $('aw-baseline'); if (!select || !baseline) return;
     const selected = new Set((State.spec && State.spec.comparison_project_ids || []).map(safeId));
+    const labels = VCS.workspace?.projectLabels?.(State.projects);
     selected.add(State.projectId); select.innerHTML = '';
     State.projects.forEach(project => {
-      const id = projectIdentity(project); if (!id) return; const label = String(project.name || id);
-      const option = document.createElement('option'); option.value = id; option.textContent = label;
+      const id = projectIdentity(project); if (!id) return;
+      const option = document.createElement('option'); option.value = id;
+      option.setAttribute('data-i18n-raw', '');
+      option.textContent = labels?.get(id) || String(project.name || id);
       option.selected = selected.has(id); select.appendChild(option);
       if (id === State.projectId) option.disabled = true;
     });
-    renderBaselineOptions(Array.from(selected), State.spec && State.spec.baseline_project_id);
+    renderBaselineOptions(Array.from(selected), State.spec && State.spec.baseline_project_id, labels);
   }
 
   function renderSensitivityControls() {
@@ -2003,10 +2160,12 @@
   function renderComparisonTable(view, box) {
     const matrix = plain(view.matrix); const projectIds = matrix.project_ids || [];
     const projects = new Map((view.projects || []).map(project => [String(project.project_id || ''), project]));
+    const labels = VCS.workspace?.projectLabels?.(State.projects);
     const headers = [{ label: tr('analysis.table.project', '项目') },
       ...(matrix.cols || []).map(label => ({ label, numeric: true }))];
     const rows = projectIds.map((projectId, index) => ({
-      cells: [plain(projects.get(projectId)).display_name || plain(projects.get(projectId)).name || projectId,
+      cells: [labels?.get(projectId) || plain(projects.get(projectId)).display_name ||
+        plain(projects.get(projectId)).name || projectId,
         ...((matrix.display_values || [])[index] || [])],
     }));
     if (!rows.length) { box.innerHTML = '';
@@ -2796,7 +2955,7 @@
     renderAuthoring();
     setText('aw-project-name', State.projectName ? `${State.projectName} · ${State.projectId}`
       : tr('analysis.project.unavailable', '当前项目不可用'));
-    const refresh = $('aw-refresh'); if (refresh) refresh.disabled = State.busy || !State.spec;
+    const refresh = $('aw-refresh'); if (refresh) refresh.disabled = State.busy || !State.projectId;
     const save = $('aw-save-view'); if (save) save.disabled = State.busy || !State.spec || State.preferenceRevision == null;
     const favorite = $('aw-favorite'); if (favorite) {
       const active = (plain(State.preferences).favorites || []).includes(State.analysisId);
@@ -2807,6 +2966,20 @@
     }
     const form = $('aw-spec-form'); if (form) form.setAttribute('aria-busy', State.busy ? 'true' : 'false');
     const controls = $('aw-controls'); if (controls) controls.disabled = State.busy || !State.spec;
+  }
+
+  function checkAnalysisIdentity(result, projectId, analysisId) {
+    const view = plain(result.view || result.analysis_view);
+    for (const source of [result.default_spec, result.spec, view, view.spec]) {
+      if (!source) continue;
+      if (source.project_id != null && safeId(source.project_id) !== projectId) {
+        throw new Error(tr('analysis.error.project_mismatch', '分析结果项目身份与当前项目不一致'));
+      }
+      if (source.analysis_id != null && safeId(source.analysis_id) !== analysisId) {
+        throw new Error(tr('analysis.navigation.mismatch', VCS.i18n && VCS.i18n.lang === 'en'
+          ? 'The response belongs to another analysis. Refresh to retry.' : '返回结果属于其他分析，请刷新重试。'));
+      }
+    }
   }
 
   async function previewCurrent() {
@@ -2824,11 +2997,13 @@
         'analysis.error.invalid_response', '分析接口没有返回有效结果'));
       if (safeId(result.project_id) !== projectId) throw new Error(tr(
         'analysis.error.project_mismatch', '分析结果项目身份与当前项目不一致'));
+      checkAnalysisIdentity(result, projectId, analysisId);
       if (JSON.stringify(request) !== requestFingerprint) return false;
       State.spec = clone(result.spec || plain(result.view).spec || request); State.view = clone(result.view || result.analysis_view || {});
       State.dirty = false; operation(tr('analysis.operation.rebuilt', '分析视图已由服务器数据与门禁重新生成。'), 'ok'); renderAll(); return true;
     } catch (error) {
-      if (intent !== State.intentGeneration || generation !== State.previewGeneration) return false;
+      if (intent !== State.intentGeneration || generation !== State.previewGeneration ||
+          !sameProject(projectId)) return false;
       showAlert(error && error.message || String(error)); operation(tr(
         'analysis.operation.failed', '分析失败；保留上一份已验证视图。'), 'bad'); return false;
     } finally { endBusy(busyToken); }
@@ -3064,17 +3239,31 @@
     return previewCurrent();
   }
 
+  function dropProjectContext() {
+    State.intentGeneration += 1; State.busyToken += 1; State.busy = false;
+    State.projectId = ''; State.projectName = ''; State.projects = [];
+    State.catalog = null; State.spec = null; State.view = null; State.dirty = false;
+    State.preferences = null; State.preferenceRevision = null;
+    State.kineticsPreviewSha = ''; State.kineticsAuditPreviewSha = '';
+    State.kineticsSelectionRevision = null; State.kineticsSelectedExportSha = '';
+    State.kineticsUploadedResult = null;
+  }
+
   async function loadBootstrap(analysisId) {
     const project = currentProject(); const id = projectIdentity(project);
-    if (!id) { showAlert(tr('analysis.bootstrap.project_missing', '当前项目尚未加载。请先从全局项目栏选择项目。'));
+    if (!id || State.projectId !== id) dropProjectContext();
+    if (!id) {
+      resetAuthoring(); renderAll();
+      showAlert(tr('analysis.bootstrap.project_missing', '当前项目尚未加载。请先从全局项目栏选择项目。'));
       operation(tr('analysis.bootstrap.waiting_context', '等待项目上下文。'), 'bad'); return false; }
     const intent = ++State.intentGeneration; const generation = ++State.bootstrapGeneration;
     State.previewGeneration += 1; const busyToken = beginBusy();
     State.kineticsPreviewSha = ''; State.kineticsAuditPreviewSha = '';
     State.kineticsUploadedResult = null;
-    State.projectId = id;
+    State.projectId = id; State.projectName = String(project.name || State.projectName);
     State.analysisId = safeId(analysisId) || 'adsorption-energy';
-    let authoringEpoch = resetAuthoring(id, State.analysisId); showAlert('');
+    State.spec = null; State.view = null;
+    const authoringEpoch = resetAuthoring(id, State.analysisId); showAlert('');
     operation(tr('analysis.bootstrap.loading', '正在读取分析注册表与项目证据…'), 'busy'); renderAll();
     try {
       const result = await VCS.call('analysis_workbench_bootstrap', id, State.analysisId);
@@ -3084,6 +3273,7 @@
         'analysis.bootstrap.failed', '分析工作台 bootstrap 失败'));
       if (safeId(result.project_id) !== id) throw new Error(tr(
         'analysis.bootstrap.project_mismatch', 'bootstrap 项目身份不一致'));
+      checkAnalysisIdentity(result, id, State.analysisId);
       State.projectName = String(result.project_name || plain(result.project).name || project.name || '');
       State.catalog = clone(result.catalog || {});
       State.projects = (Array.isArray(result.projects) ? result.projects : []).map(project => ({
@@ -3093,18 +3283,14 @@
       })).filter(project => project.project_id);
       State.spec = clone(result.default_spec || result.spec || {});
       State.view = clone(result.view || result.analysis_view || {});
-      State.analysisId = safeId(State.spec.analysis_id) || State.analysisId;
-      if (State.authoringAnalysisId !== State.analysisId) {
-        authoringEpoch = resetAuthoring(id, State.analysisId);
-      }
       const preferences = plain(result.preferences); State.preferences = clone(preferences.preferences || preferences);
       State.preferenceRevision = Number.isInteger(result.preference_revision) ? result.preference_revision : Number.isInteger(preferences.revision) ? preferences.revision : null;
       State.dirty = false; operation(tr('analysis.bootstrap.loaded', '分析工作台已加载。'), 'ok');
       renderAll();
       await loadAuthoringBootstrap(id, authoringEpoch, State.analysisId);
-      return true;
+      return intent === State.intentGeneration && sameProject(id);
     } catch (error) {
-      if (intent !== State.intentGeneration || generation !== State.bootstrapGeneration) return false;
+      if (intent !== State.intentGeneration || generation !== State.bootstrapGeneration || !sameProject(id)) return false;
       State.spec = null; State.view = null; showAlert(error && error.message || String(error));
       State.authoringBootstrapStatus = 'unavailable';
       State.networkAuthoring.status = 'unavailable'; State.modelAuthoring.status = 'unavailable';
@@ -3130,12 +3316,14 @@
     const name = window.prompt(tr('analysis.templates.name_prompt', '视图模板名称'),
       tr('analysis.templates.default_name', '{analysis}视图', { analysis: analysisLabel }));
     if (!name) return; const id = `view-${Date.now().toString(36)}`;
+    const projectId = State.projectId;
     const busyToken = beginBusy(); renderAll();
     try {
       const result = await VCS.call('analysis_preferences_update', {
         id, name: String(name).slice(0, 80), analysis_id: State.analysisId,
         spec: requestFromControls(),
       }, State.projectId, State.preferenceRevision, false);
+      if (busyToken !== State.busyToken || !sameProject(projectId)) return;
       if (result && result.conflict === true) {
         State.preferenceRevision = result.revision;
         State.preferences = clone(result.preferences || {});
@@ -3144,16 +3332,20 @@
         'analysis.templates.save_failed', '保存视图失败'));
       State.preferenceRevision = result.revision; State.preferences = clone(result.preferences || {});
       renderAll(); VCS.toast(tr('analysis.templates.saved', '分析视图已保存'));
-    } catch (error) { showAlert(error && error.message || String(error)); }
+    } catch (error) {
+      if (busyToken === State.busyToken && sameProject(projectId)) showAlert(error && error.message || String(error));
+    }
     finally { endBusy(busyToken); }
   }
 
   async function toggleFavorite() {
     if (State.preferenceRevision == null || State.busy) return;
+    const projectId = State.projectId;
     const active = (plain(State.preferences).favorites || []).includes(State.analysisId);
     const busyToken = beginBusy(); renderAll();
     try {
       const result = await VCS.call('analysis_preferences_favorite', State.analysisId, !active, State.preferenceRevision);
+      if (busyToken !== State.busyToken || !sameProject(projectId)) return;
       if (result && result.conflict === true) {
         State.preferenceRevision = result.revision;
         State.preferences = clone(result.preferences || {});
@@ -3161,20 +3353,25 @@
       if (!result || result.ok === false) throw new Error(result && result.error || tr(
         'analysis.favorite.update_failed', '更新收藏失败'));
       State.preferenceRevision = result.revision; State.preferences = clone(result.preferences || {}); renderAll();
-    } catch (error) { showAlert(error && error.message || String(error)); }
+    } catch (error) {
+      if (busyToken === State.busyToken && sameProject(projectId)) showAlert(error && error.message || String(error));
+    }
     finally { endBusy(busyToken); }
   }
 
   async function enterWorkbench(detail) {
     const wanted = routeAnalysis(detail);
+    if (State.busy && !State.spec && wanted === State.analysisId && sameProject(State.projectId)) return false;
     if (wanted !== State.analysisId || !State.spec || !sameProject(State.projectId)) return loadBootstrap(wanted);
     renderAll(); return true;
   }
 
   function wire() {
+    if ($('aw-registry')) wireRegistryNavigation($('aw-registry'));
     const registry = $('aw-registry'); if (registry) registry.addEventListener('click', event => {
-      const button = event.target.closest('[data-analysis-id]'); if (!button || State.busy) return;
-      const record = analysisRecord(button.dataset.analysisId); if (!record) return;
+      const button = event.target.closest('[data-analysis-id]'); if (!button || button.disabled || State.busy) return;
+      const record = analysisRecord(button.dataset.analysisId);
+      if (!record || record.activatable !== true || record.capability_status !== 'available') return;
       if (VCS.workspace && typeof VCS.workspace.navigateRoute === 'function' && record.route &&
           ROUTE_ANALYSIS[record.route] === record.id) {
         VCS.workspace.navigateRoute(record.route, { projectId: State.projectId, source: 'analysis-registry' });
@@ -3191,7 +3388,10 @@
       }
       State.dirty = true; previewCurrent();
     });
-    if ($('aw-refresh')) $('aw-refresh').addEventListener('click', previewCurrent);
+    if ($('aw-refresh')) $('aw-refresh').addEventListener('click', () => {
+      if (State.spec) previewCurrent();
+      else if (!State.busy && sameProject(State.projectId)) loadBootstrap(State.analysisId);
+    });
     if ($('aw-save-view')) $('aw-save-view').addEventListener('click', saveView);
     if ($('aw-favorite')) $('aw-favorite').addEventListener('click', toggleFavorite);
     if ($('aw-kinetics-preview-export')) {
@@ -3249,11 +3449,18 @@
         setTimeout(() => enterWorkbench(event.detail), 0);
       } else if (event.detail && event.detail.page !== 'analysis-workbench') resetAuthoring();
     });
-    document.addEventListener('vcs:workspace-project', () => {
-      resetAuthoring();
-      const page = $('page-analysis-workbench'); if (page && !page.hidden) enterWorkbench();
+    document.addEventListener('vcs:workspace-project', event => {
+      const page = $('page-analysis-workbench');
+      if (page && !page.hidden && !plain(event.detail).cleared) enterWorkbench();
+      else if (plain(event.detail).cleared || !sameProject(State.projectId)) {
+        dropProjectContext(); resetAuthoring(); renderAll();
+        showAlert(''); operation(tr('analysis.bootstrap.waiting_context', '等待项目上下文。'));
+      }
     });
-    document.addEventListener('vcs:language', () => { if (State.catalog) renderAll(); });
+    document.addEventListener('vcs:language', () => {
+      if (State.catalog) renderAll();
+      else if (registryUI) updateRegistryNavigation();
+    });
   }
 
   if (window.__VCS_TEST__ === true) {

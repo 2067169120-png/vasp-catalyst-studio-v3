@@ -55,6 +55,23 @@ function vcsModalKeydown(event) {
 
 document.addEventListener('keydown', vcsModalKeydown, true);
 
+// 只合并正在进行的同参数只读目录查询。可变状态、凭据和所有写操作始终独立调用。
+const catalogRequests = new Map();
+const staticCatalogs = new Set(['task_catalog', 'engine_list', 'scenario_list']);
+
+async function readCatalog(method, fn, args) {
+  const id = JSON.stringify([method, args]);
+  let pending = catalogRequests.get(id);
+  if (!pending) {
+    pending = Promise.resolve().then(() => fn(...args)).finally(() => catalogRequests.delete(id));
+    catalogRequests.set(id, pending);
+  }
+  const value = await pending;
+  if (value == null) return value;
+  return typeof structuredClone === 'function'
+    ? structuredClone(value) : JSON.parse(JSON.stringify(value));
+}
+
 const VCS = {
   // pywebview 就绪信号:桥挂载完成后触发 'pywebviewready'
   ready: new Promise(res => {
@@ -71,7 +88,8 @@ const VCS = {
     if (typeof fn !== 'function') {
       return { error: VCS.t('bridge.method_missing', { method }, '桥方法不存在：{method}') };
     }
-    const out = await fn(...args);
+    const out = staticCatalogs.has(method)
+      ? await readCatalog(method, fn, args) : await fn(...args);
     if (out && out.error === 'NEED_PASSWORD') {
       const pw = await VCS.password();
       if (pw === null) return { cancelled: true };
@@ -198,7 +216,7 @@ const VCS = {
       const finish = v => { if (!done) { done = true; res(v); } };
       const m = VCS.modal({
         title: VCS.t ? VCS.t('common.confirm', {}, '请确认') : '请确认',
-        bodyHTML: `<div></div>`,
+        bodyHTML: '<div class="confirm-message"></div>',
         actions: [
           { label: VCS.t ? VCS.t('common.cancel', {}, '取消') : '取消', quiet: true,
             onClick: mm => { mm.close(); finish(false); } },
@@ -343,6 +361,11 @@ async function focusPendingJob(jobDir) {
   if (window.Jobs && typeof window.Jobs.reload === 'function') {
     await window.Jobs.reload();
   }
+  const search = document.getElementById('jf-search');
+  if (search && search.value) {
+    search.value = '';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  }
   ['jf-cluster', 'jf-status'].forEach(id => {
     const el = document.getElementById(id);
     if (el && el.value) {
@@ -469,18 +492,24 @@ VCS.densityApply = function (name) {
 };
 
 // ── 侧栏底部:动态显示当前默认集群(取 profiles 首个;无则"未配置集群") ──
-VCS.refreshNavFoot = async function () {
+VCS.refreshNavFoot = async function (response) {
   const foot = document.getElementById('nav-foot');
   if (!foot) return;
   try {
-    const r = await VCS.call('list_profiles');
+    const r = response || await VCS.call('list_profiles');
+    if (r && r.error) {
+      foot.textContent = VCS.t('dashboard.data.unavailable', {}, '数据暂不可用');
+      return;
+    }
     const profs = (r && r.profiles) || [];
-    if (!profs.length) { foot.textContent = '未配置集群'; return; }
+    if (!profs.length) { foot.textContent = VCS.t('nav.foot.no_cluster', {}, '未配置集群'); return; }
     const p = profs[0];
     const sched = p.scheduler ? ' · ' + p.scheduler : '';
     foot.innerHTML = `${VCS.esc((p.username ? p.username + '@' : '') + (p.name || ''))}` +
       `<br>${VCS.esc((p.hostname || '') + sched)}`;
-  } catch (_) { foot.textContent = '未配置集群'; }
+  } catch (_) {
+    foot.textContent = VCS.t('dashboard.data.unavailable', {}, '数据暂不可用');
+  }
 };
 
 // ── 化学元素徽章:从体系名提取首个金属符号 → CPK 风格色块 + 白字(色盲安全靠文字) ──
@@ -747,12 +776,11 @@ const i18nAttributeSource = new WeakMap();
 VCS.i18n = { dict: {}, source: {}, reverse: new Map(), lang: 'zh', observer: null };
 
 function i18nFormat(value, params) {
-  let text = String(value == null ? '' : value);
-  Object.entries(params || {}).forEach(([key, replacement]) => {
-    text = text.replace(new RegExp('\\{' + String(key).replace(/[.*+?^${}()|[\\]\\]/g, '\\$&') + '\\}', 'g'),
-      String(replacement));
-  });
-  return text;
+  // 单遍替换不会把项目名里的 $&、$1 或 {other} 当成模板指令。
+  const raw = String(value == null ? '' : value);
+  if (!params || !raw.includes('{')) return raw;
+  return raw.replace(/\{([^{}]+)\}/g, (original, key) =>
+    Object.prototype.hasOwnProperty.call(params, key) ? String(params[key]) : original);
 }
 
 VCS.t = function (key, params, fallback) {
@@ -855,10 +883,14 @@ VCS.applyI18n = function (dict, source) {
     });
   }
 };
+let requestedLanguage = 0;
 VCS.loadLang = async function (lang) {
+  const request = ++requestedLanguage;
   let lg = lang;
   if (!lg) { const g = await VCS.call('lang_get'); lg = (g && g.lang) || 'zh'; }
+  if (request !== requestedLanguage) return VCS.i18n.lang;
   const r = await VCS.call('i18n_dict', lg);
+  if (request !== requestedLanguage) return VCS.i18n.lang;
   if (!(r && r.ok && r.dict && r.source)) throw new Error((r && r.error) || 'language bundle unavailable');
   lg = r.lang === 'en' ? 'en' : 'zh'; VCS.i18n.lang = lg;
   VCS.applyI18n(r.dict, r.source);
@@ -981,17 +1013,18 @@ function refreshModeChip() {
   const chip = document.getElementById('mode-chip');
   if (!chip) return;
   const sc = VCS.scenario || {};
-  const engine = String(VCS.activeEngine || 'vasp').toUpperCase();
   const scenarioName = (VCS.i18n.lang === 'en' && sc.name_en) || sc.name || sc.key ||
     VCS.t('settings.scenario.label', {}, '工作模式', 'Workflow mode');
-  chip.textContent = scenarioName + ' · ' + engine;
-  chip.title = VCS.t(
+  chip.textContent = scenarioName;
+  chip.title = scenarioName + ' · ' + VCS.t(
     'legacy.dynamic.app.0010', {},
     '切换工作模式、计算引擎或本次计算类型',
     'Switch workflow mode, compute engine, or calculation type');
 }
 
 document.addEventListener('vcs:language', refreshModeChip);
+document.addEventListener('vcs:language', renderHealth);
+document.addEventListener('vcs:language', renderConnBanner);
 
 let scenarioNavigationGeneration = 0;
 
@@ -1209,7 +1242,8 @@ VCS.ready.then(async () => {
   try {
     await window.pywebview.api.ping();     // 确认桥活性(失败则走 catch)
     renderHealth();                        // 初始:仅"界面桥 ✓"
-    VCS.refreshNavFoot();
+    // 默认首页会把已有的 list_profiles 结果复用到侧栏。
+    if (!window.Dashboard) VCS.refreshNavFoot();
     VCS.pipeline.reconfigure();
     try { await VCS.loadLang(); } catch (_) { /* 语言失败不挡界面 */ }
     try {

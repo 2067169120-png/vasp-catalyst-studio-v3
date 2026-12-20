@@ -16,7 +16,7 @@ import math
 import os
 import shutil
 import tempfile
-import time
+import uuid
 
 from vcstudio.generate.incar_builder import parse_incar
 from vcstudio.generate.job_builder import _infer_task_type, build_job_dir
@@ -458,7 +458,7 @@ def _write_quick_manifest(job_dir: str, *, name: str, source: str,
                           engine: str, copied: list[str], mode: str,
                           build_result: dict | None = None,
                           structure: str = '', source_incar: str = '',
-                          source_incar_origin: str = '') -> None:
+                          source_incar_origin: str = '') -> str:
     """为复制/自动生成两条路径写统一、可追溯的 job.yaml。"""
     build_result = build_result or {}
     sha = {fn: manifest_mod.sha256_file(os.path.join(job_dir, fn)) for fn in copied}
@@ -509,7 +509,7 @@ def _write_quick_manifest(job_dir: str, *, name: str, source: str,
         incar_label = '本目录 INCAR' if source_incar_origin == 'local' else '共享 INCAR'
         warnings.insert(0, f'由源结构 + {incar_label} 自动生成；源文件未被修改')
     manifest = manifest_mod.new_manifest(
-        job_id=f'{name}-{time.strftime("%Y%m%d-%H%M%S")}',
+        job_id=f'quick-{uuid.uuid4().hex}',
         system=_job_name_for(source, engine),
         task_type=task_type,
         calc_type=str(build_result.get('calc_type') or ''),
@@ -519,6 +519,7 @@ def _write_quick_manifest(job_dir: str, *, name: str, source: str,
     from vcstudio.shared.scientific_inputs import record_input_closure
     record_input_closure(job_dir, manifest)
     manifest_mod.save_manifest(job_dir, manifest)
+    return manifest['job_id']
 
 
 def build_quick_jobs(files: list, out_root: str, *, job_prefix: str = '',
@@ -649,7 +650,7 @@ def build_quick_jobs(files: list, out_root: str, *, job_prefix: str = '',
                     issues = validate_vasp_quartet(stage)
                     if issues:
                         raise ValueError('四件套复核失败：' + '；'.join(issues))
-            _write_quick_manifest(
+            job_id = _write_quick_manifest(
                 stage, name=name, source=source, engine=engine, copied=copied,
                 mode=mode, build_result=build_result, structure=structure,
                 source_incar=(item.get('source_incar') or ''),
@@ -670,7 +671,7 @@ def build_quick_jobs(files: list, out_root: str, *, job_prefix: str = '',
                 'status': 'generation_failed' if item.get('mode') == 'generate' else 'copy_failed',
             })
             continue
-        result['jobs'].append({'dir': job_dir, 'name': name,
+        result['jobs'].append({'dir': job_dir, 'name': name, 'id': job_id,
                                'engine': engine, 'files': copied,
                                'mode': item.get('mode') or 'copy',
                                'warnings': list((build_result or {}).get('warnings') or [])})

@@ -573,6 +573,6 @@ def test_quick_submit_ui_scans_automatically_and_selects_new_jobs():
     assert "VCS.call('quick_submit_scan', QS.files, qsSharedIncar())" in jobs_js
     assert "'quick_submit_build', QS.files, out, '', shared, lib, calcType" in jobs_js
     assert 'State.selected.add(job.dir)' in jobs_js
-    assert "wire('qs-go-submit', doSubmit)" in jobs_js
+    assert "if (!QS.building && preparedSelectionMatches()) return doSubmit();" in jobs_js
     assert "next.scrollIntoView({ behavior: 'smooth', block: 'center' })" in jobs_js
     assert "card.scrollIntoView({ behavior: 'smooth', block: 'start' })" not in jobs_js

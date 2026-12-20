@@ -20,13 +20,13 @@ def _locale(name: str) -> dict[str, str]:
 
 
 def test_language_bundle_keeps_explicit_target_and_exact_zh_source():
-    api = _source("app.js")
-    backend = (ROOT / "vcstudio" / "gui_web" / "api.py").read_text(
-        encoding="utf-8"
-    )
+    from vcstudio.gui_web.api import Api
 
-    assert "export_bundle_for_js" in backend
-    assert "'source': source" in backend
+    api = _source("app.js")
+    result = Api().i18n_dict("en")
+    assert result["ok"] and result["lang"] == "en"
+    assert result["dict"] == _locale("en")
+    assert result["source"] == _locale("zh")
     assert "VCS.i18n = { dict: {}, source: {}" in api
     assert "VCS.applyI18n(r.dict, r.source)" in api
     assert "VCS.t = function (key, params, fallback)" in api

@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from vcstudio.shared.digests import sha256_file as _file_sha256
 from vcstudio.generate import task_catalog
 from vcstudio.generate.incar_builder import (
     dipole_correction_keys,
@@ -586,14 +587,6 @@ def catalog() -> dict[str, Any]:
         "recommendation_only": True,
         "authorizes_submission": False,
     }
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _native_text_sha256(value: str) -> str:

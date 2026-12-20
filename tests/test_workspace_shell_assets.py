@@ -208,7 +208,8 @@ def test_explicit_route_focus_runs_after_next_frame_and_is_not_stolen_by_heading
         r'async function applyRouteNow\(route, options = \{\}\) \{(.*?)\n  \}',
         workspace, re.S,
     ).group(1)
-    frame = apply_now.index('await new Promise(resolve => requestAnimationFrame(')
+    frame = apply_now.index('await waitForRouteFrame()')
+    assert 'requestAnimationFrame(finish)' in workspace
     explicit = apply_now.index('const focused = await VCS.focusNavigationTarget(')
     assert frame < explicit
     assert 'if (!hasExplicitFocus) focusPageHeading(' in apply_now
@@ -243,7 +244,7 @@ def test_initial_history_index_handles_a_null_browser_state():
 
 def test_job_route_rejects_unknown_status_instead_of_showing_all_jobs():
     workspace = _source('workspace.js')
-    assert "const JOB_STATUS_FILTERS = new Set(['queue', 'run', 'need', 'done', 'fail']);" in workspace
+    assert "const JOB_STATUS_FILTERS = new Set(['queue', 'run', 'need', 'done', 'fail', 'attention']);" in workspace
     assert "return JOB_STATUS_FILTERS.has(status) ? status : '';" in workspace
     assert "if (name !== 'cluster') return safeToken(value, JOB_TOKEN);" in workspace
     assert "out.length > 128" in workspace

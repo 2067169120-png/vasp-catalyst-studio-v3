@@ -168,7 +168,8 @@ def _as_number(v):
 
 def validate_and_complete_incar(incar_dict, elements, counts,
                                 lib_root: str | None = None,
-                                force_encut: int | None = None):
+                                force_encut: int | None = None, *,
+                                max_enmax_ev: float | None = None):
     """尊重用户 INCAR,只对【缺失键】产补全项;值不合理只 warn 不改。
 
     force_encut:项目级统一 ENCUT。吸附能项目里各成员(clean_slab / slab+ads /
@@ -187,12 +188,10 @@ def validate_and_complete_incar(incar_dict, elements, counts,
     upper = {str(k).upper(): v for k, v in incar_dict.items()}
     present = set(upper)
 
-    _enmax_cache = {}
-
     def enmax_max():
-        if 'v' not in _enmax_cache:
-            _enmax_cache['v'] = potcar.max_enmax(elements, lib_root)
-        return _enmax_cache['v']
+        # 整套生成时取自本次拼接的同一份赝势。独立预览只读文件头。
+        return (potcar.max_enmax(elements, lib_root) if max_enmax_ev is None
+                else max_enmax_ev)
 
     # D1 / D2:ENCUT
     if 'ENCUT' not in present:

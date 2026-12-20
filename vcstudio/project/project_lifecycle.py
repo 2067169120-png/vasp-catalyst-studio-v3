@@ -4,8 +4,8 @@ The project registry and ``project.yaml`` are the authorities for location and
 identity.  Every mutation is preceded by a hash-bound :class:`LifecyclePlan`;
 ``apply`` rejects a plan when either authority changed after preflight.
 
-Only schema-known project-local locators are rebased.  Provenance strings,
-report markers, notes, and arbitrary YAML values are deliberately left alone.
+Only schema-known project-local locators are rebased. Provenance strings and
+notes stay intact. Report registrations belong to a single project identity.
 """
 from __future__ import annotations
 
@@ -503,12 +503,33 @@ def _namespace(name: str, project_uuid: str) -> str:
 
 def _apply_identity(project: dict[str, Any], project_uuid: str) -> str | None:
     project["project_uuid"] = project_uuid
+    for key in ("autopilot_report", "autopilot_report_done", "autopilot_report_blocked"):
+        project.pop(key, None)
     preparation = project.get("preparation")
     if isinstance(preparation, dict):
         preparation["project_uuid"] = project_uuid
     namespace = _namespace(str(project.get("name") or "project"), project_uuid)
     project["remote_namespace"] = namespace
     return namespace
+
+
+def _report_store(root: Path) -> Path:
+    """Never redirect a reminted project's report writes into another tree."""
+    directory = root / ".vcstudio" / "reports"
+    for path in (directory.parent, directory):
+        if os.path.lexists(path) and (
+                not path.is_dir() or path.is_symlink() or _canonical_path(path) != path):
+            raise ProjectLifecycleError(
+                "report_store_invalid", "The project report store must be a local directory."
+            )
+    return directory
+
+
+def _prior_report_store(root: Path, record: dict[str, Any]) -> Path:
+    transaction = str(record.get("transaction_id") or "")
+    if not _UUID_RE.fullmatch(transaction):
+        raise ProjectLifecycleError("journal_invalid", "Invalid report store transaction.")
+    return _report_store(root).with_name(f"reports-prior-{transaction}")
 
 
 def _iter_locator_values(project: dict[str, Any]) -> Iterable[str]:
@@ -1199,6 +1220,16 @@ class ProjectLifecycleService:
                         "the original project instance was not restored"
                     )
             elif action == "adopt":
+                if record.get("detached_report_store"):
+                    prior = _prior_report_store(source, record)
+                    active = _report_store(source)
+                    if os.path.lexists(prior):
+                        if (prior.is_symlink() or _canonical_path(prior) != prior
+                                or not prior.is_dir()):
+                            raise OSError("Invalid prior project report store.")
+                        _rename_noreplace(prior, active)
+                    elif not active.is_dir():
+                        raise OSError("The original project report store is missing.")
                 for snapshot in record.get("backups") or []:
                     self._restore_file_projection(snapshot)
             else:
@@ -1784,7 +1815,18 @@ class ProjectLifecycleService:
         }
         projected_ledger = self._project_ledger(plan, ledger_entries)
         try:
-            self._copytree(source_root, stage, symlinks=True)
+            reports = _report_store(source_root)
+
+            def skip_report_store(directory, names):
+                if Path(directory) != reports.parent:
+                    return []
+                return [name for name in names if Path(directory) / name == reports]
+
+            self._copytree(source_root, stage, symlinks=True, ignore=skip_report_store)
+            if os.path.lexists(_report_store(stage)):
+                raise ProjectLifecycleError(
+                    "report_store_invalid", "The clone inherited a report registration."
+                )
             self._write_owner(stage, record)
             self._assert_project_cas(Path(plan.source_project_file), plan)
             self._assert_jobs_cas(plan)
@@ -1998,6 +2040,18 @@ class ProjectLifecycleService:
                 (path, _yaml_bytes(manifest))
                 for path, _original, manifest in updates
             ]
+            # A copied folder can contain real historical artifacts. Detach
+            # their entire index and journals without deleting or relabelling
+            # them. The journal also covers a crash before or after the rename.
+            if plan.identity_mode == "remint" and _report_store(root).is_dir():
+                prior = _prior_report_store(root, record)
+                if os.path.lexists(prior):
+                    raise ProjectLifecycleError(
+                        "report_store_conflict", "The prior report store already exists."
+                    )
+                record["detached_report_store"] = True
+                self._journal_phase(record, "detaching_reports")
+                _rename_noreplace(_report_store(root), prior)
             self._prepare_file_projections(
                 record, [(project_file, project_bytes), *job_projections])
             _atomic_write(project_file, project_bytes)

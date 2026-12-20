@@ -7,9 +7,10 @@ and features are all welcome.
 ## Development setup
 
 ```bash
-git clone https://github.com/vasp-catalyst-studio/vcstudio
-cd vcstudio
-pip install -e .[dev]
+git clone https://github.com/2067169120-png/vasp-catalyst-studio-v3.git
+cd vasp-catalyst-studio-v3
+python -m pip install -e ".[dev,gui,charts,mol,docs]"
+python -m pip check
 ```
 
 Runtime dependencies are intentionally minimal (PyYAML, paramiko, keyring).
@@ -19,8 +20,13 @@ library and test suite run on Linux as well.
 ## Running the tests
 
 ```bash
-python -m pytest
+python -m ruff check vcstudio tests packaging tools
+python -m pytest -q -p no:cacheprovider --cov=vcstudio --cov-fail-under=60
 ```
+
+Install Node.js for the executable browser-script regressions. The Windows
+one-file build also needs the `packaging` extra. See the
+[workbench verification guide](docs/workbench-refactor.md) for local smoke checks.
 
 The full suite must pass before any commit. Optional integration smokes are
 gated behind environment flags (e.g. `VCS_ORIGIN_SMOKE=1` for OriginLab

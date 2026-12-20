@@ -59,7 +59,7 @@ def test_research_explorer_is_mounted_on_home_and_project_without_a_new_route():
         'src="research-explorer.js"') < html.index('src="analysis-workbench.js"')
     route_block = workspace.split("const ROUTES = Object.freeze({", 1)[1].split(
         "const AREA_LABELS", 1)[0]
-    assert len(re.findall(r"^\s{4}(?:'[^']+'|home):\s*\{", route_block, re.M)) == 34
+    assert len(re.findall(r"^\s{4}(?:'[^']+'|home):\s*\{", route_block, re.M)) == 35
     assert "research-explorer" not in route_block
     assert "VCS.navigate" not in script
     assert "const ROUTES" not in script
@@ -265,6 +265,144 @@ assert.match(html, /inferred · logical/);
 assert.match(html, /frozen report graph remains separate/);
 assert.ok(!html.includes('report_evidence_graph') ||
   html.includes('frozen report graph remains separate'));
+""",
+        str(ASSETS / "research-explorer.js"),
+    )
+
+
+def test_collapsed_explorers_share_one_lazy_bootstrap_and_recover_after_errors():
+    _run_node(
+        r"""
+const home = element('home', {open:false});
+const project = element('project', {open:false});
+const hosts = [home, project].map(panel => element('host-' + panel.id, {
+  dataset:{researchExplorerHost:panel.id},
+  closest(selector) { return selector === 'details' ? panel : null; },
+}));
+document.querySelectorAll = selector => selector === '[data-research-explorer-host]' ? hosts : [];
+const pending = deferred();
+const calls = [];
+VCS.call = async (method, ...args) => {
+  calls.push([method, ...args]);
+  if (method === 'research_explorer_bootstrap') return pending.promise;
+  throw Error('private backend detail');
+};
+loadAsset(process.argv[1]);
+const seam = window.__VCS_RESEARCH_EXPLORER_TEST__;
+document.dispatchEvent(new Event('DOMContentLoaded'));
+document.dispatchEvent(new CustomEvent('vcs:page', {detail:{page:'dashboard'}}));
+await Promise.resolve();
+assert.deepEqual(calls, []);
+for (const panel of [home, project]) {
+  panel.open = true;
+  panel.dispatchEvent(new Event('toggle'));
+}
+await waitFor(() => calls.length);
+assert.deepEqual(calls, [['research_explorer_bootstrap']]);
+pending.resolve({ok:true, table:{rows:[], sample_count:0, visible_count:0}});
+await waitFor(() => !seam.State.busy);
+assert.ok(hosts.every(host => host.innerHTML.includes('rex-controls')));
+assert.equal(await seam.callQuery(), false);
+assert.equal(seam.State.busy, false);
+assert.ok(!hosts[0].innerHTML.includes('private backend detail'));
+assert.match(hosts[0].innerHTML, /role="alert"/);
+""",
+        str(ASSETS / "research-explorer.js"),
+    )
+
+
+def test_explorer_filters_keep_project_scope_and_reject_invalid_ranges():
+    _run_node(
+        r"""
+document.querySelectorAll = () => [];
+loadAsset(process.argv[1]);
+const seam = window.__VCS_RESEARCH_EXPLORER_TEST__;
+const fields = new Map();
+const host = {querySelector(selector) {
+  const key = selector.match(/data-rex-field="([^"]+)"/)[1];
+  if (!fields.has(key)) fields.set(key, element(key));
+  return fields.get(key);
+}};
+seam.State.request.filters.project_ids = ['project-a'];
+const request = seam.requestFromHost(host);
+assert.deepEqual(request.filters.project_ids, ['project-a']);
+fields.get('energy_min_eV').value = 'unknown';
+assert.equal(seam.requestFromHost(host), null);
+fields.get('energy_min_eV').value = '1.0';
+fields.get('energy_max_eV').value = '-1.0';
+assert.equal(seam.requestFromHost(host), null);
+fields.get('energy_max_eV').value = '5e1';
+assert.equal(seam.requestFromHost(host).filters.energy_max_eV, 50);
+assert.equal(seam.State.request.filters.energy_min_eV, undefined);
+""",
+        str(ASSETS / "research-explorer.js"),
+    )
+
+
+def test_pagination_uses_only_server_cursors_and_resets_on_new_query():
+    _run_node(
+        r"""
+document.querySelectorAll = () => [];
+const calls = [];
+VCS.call = async (method, request) => {
+  calls.push({method, request});
+  const next = request.cursor === 'page-2' ? 'page-3' : request.cursor ? null : 'page-2';
+  return {ok:true,table:{next_cursor:next, rows:[]}};
+};
+loadAsset(process.argv[1]);
+const seam = window.__VCS_RESEARCH_EXPLORER_TEST__;
+seam.State.request.filters.project_ids = ['p'];
+await seam.callQuery();
+await seam.changePage('next');
+await seam.changePage('next');
+await seam.changePage('next');
+assert.equal(calls.length, 3);
+await seam.changePage('previous');
+await seam.changePage('previous');
+await seam.changePage('previous');
+assert.deepEqual(calls.map(x=>x.request.cursor), [undefined,'page-2','page-3','page-2',undefined]);
+assert.ok(calls.every(x=>x.request.filters.project_ids[0] === 'p'));
+assert.ok(!Object.hasOwn(seam.State.request, 'cursor'));
+await seam.changePage('next');
+await seam.callQuery();
+assert.deepEqual(seam.State.pageCursors,[null]);
+""",
+        str(ASSETS / "research-explorer.js"),
+    )
+
+
+def test_saving_a_view_sends_the_visible_draft_and_confirmed_revision_only():
+    _run_node(
+        r"""
+document.querySelectorAll = () => [];
+const calls = [];
+VCS.call = async (...args) => {
+  calls.push(args);
+  return {ok:true,authority_id:'v',revision:4,views:[]};
+};
+loadAsset(process.argv[1]);
+const seam = window.__VCS_RESEARCH_EXPLORER_TEST__;
+const fields = {
+  saved_view:'v1',view_name:'Pt surface',formula:'Pt',sort_key:'energy_eV',
+  sort_direction:'desc',axis_x:'energy_eV',axis_y:'barrier_eV',
+};
+const host = {querySelector(selector) {
+  const key = selector.match(/data-rex-field="([^"]+)"/)[1];
+  return {value:fields[key] || '',checked:true};
+}};
+seam.State.savedViews = {authority_id:'v',revision:3,views:[{name:'old',id:'v1'}]};
+VCS.confirm = async()=>false;
+await seam.changeView(host,true);
+await seam.changeView(host,false);
+assert.deepEqual(calls,[]);
+VCS.confirm = async()=>true;
+await seam.changeView(host,false);
+assert.deepEqual(calls,[['research_view_save', {
+  id:'v1', name:'Pt surface', filters:{method_compatible:true,formula:'Pt'},
+  sort:{key:'energy_eV',direction:'desc'}, axes:{x:'energy_eV',y:'barrier_eV'},
+},'v',3]]);
+assert.equal(seam.State.savedViews.revision,4);
+assert.equal(seam.State.savingView,false);
 """,
         str(ASSETS / "research-explorer.js"),
     )

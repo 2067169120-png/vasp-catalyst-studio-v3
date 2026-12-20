@@ -25,7 +25,8 @@ def test_multi_project_selection_is_persistent_state_not_a_dom_snapshot():
     assert "localStorage.setItem(COMPARE_PROJECT_IDS_KEY" in js
     assert "function selectedCompareProjectIds()" in js
     assert "function localComparisonPreview(ids)" in js
-    assert "if (listSucceeded) reconcileCompareSelection()" in js
+    assert "if (listSucceeded && !partial) reconcileCompareSelection()" in js
+    assert "ids.length === State.compareProjectIds.size" in js
     assert "else restoreCompareSelection()" in js
     assert "const ids = selectedCompareProjectIds()" in compare
     assert "querySelectorAll('input:checked')" not in compare

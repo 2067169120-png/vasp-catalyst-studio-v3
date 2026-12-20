@@ -118,6 +118,15 @@ global.VCS = {
   t: (_key, _params, fallback) => fallback,
   call: (name, payload) => {
     calls.push([name, payload]);
+    if (name === 'method_recipe_catalog') return Promise.resolve({
+      ok: true, catalog: {
+        tasks: [{key:'relax',name_zh:'弛豫',name_en:'Relax',systems:['slab']}],
+        lab_policies:{ policies:[
+          {id:'p1',label_zh:'表面',label_en:'Surface',applicability:['slab']},
+          {id:'p2',label_zh:'分子',label_en:'Molecule',applicability:['molecule']},
+        ]},
+      },
+    });
     if (name === 'method_recipe_preview') return new Promise(resolve => {
       pendingPreviews.push({ payload, resolve });
     });
@@ -142,6 +151,17 @@ vm.runInThisContext(fs.readFileSync(process.env.GENERATE_SOURCE, 'utf8'), {
 });
 
 (async () => {
+  await window.Generate.methodRecipe.reloadCatalog();
+  assert.equal(ids['mr-task'].options[0].textContent, 'Relax');
+  assert.deepEqual(ids['mr-policy'].options.map(item => item.value), ['', 'p1']);
+  ids['mr-policy'].value = 'p1';
+  ids['mr-system'].value = 'molecule';
+  await window.Generate.methodRecipe.reloadCatalog();
+  assert.deepEqual(ids['mr-policy'].options.map(item => item.value), ['', 'p2']);
+  assert.equal(ids['mr-policy'].value, '');
+  ids['mr-system'].value = 'slab';
+  await window.Generate.methodRecipe.reloadCatalog();
+  ids['mr-task'].value = 'relax';
   const draft = window.Generate.methodRecipe.collectDraft();
   assert.equal(draft.encut_value, null);
   assert.equal(draft.kpoints_grid, null);

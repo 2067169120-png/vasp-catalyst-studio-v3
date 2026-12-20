@@ -798,7 +798,6 @@
         if (inp) inp.value = r.path;
       }
     });
-    loadToolPaths();
     loadCatalog();
     onLocationChange();
     document.addEventListener('vcs:language', () => {
@@ -813,8 +812,5 @@
   document.addEventListener('vcs:page', e => {
     if (e.detail && e.detail.page === 'wavefunction') { init(); loadToolPaths(); }
   });
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-  else init();
-
   window.Wavefn = { reload: loadCatalog };
 })();

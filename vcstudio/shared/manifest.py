@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import tempfile
 import time
@@ -18,6 +17,7 @@ from pathlib import Path
 
 import yaml
 
+from vcstudio.shared.digests import sha256_file
 from vcstudio import __version__
 
 SCHEMA_VERSION = 1
@@ -73,15 +73,6 @@ def normalize_task_type(task_type: str) -> str:
 
 def _now_iso() -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%S')
-
-
-def sha256_file(path: str | os.PathLike) -> str:
-    """文件 sha256(溯源:结果对应哪份输入)。"""
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(65536), b''):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def incar_source_label(validate: bool, completions: dict | None) -> str:
@@ -173,6 +164,27 @@ def save_manifest(job_dir: str | os.PathLike, manifest: dict) -> Path:
     return target
 
 
+class _ManifestLoader(yaml.SafeLoader):
+    """Check explicit keys before PyYAML expands merges and their legal overrides."""
+
+    def compose_mapping_node(self, anchor):
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key, _ in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                field = (key.tag, key.value)
+                if field in seen:
+                    raise yaml.YAMLError('Duplicate field in job.yaml')
+                seen.add(field)
+        return node
+
+
+# Explicit YAML tags can raise built-in errors directly from SafeLoader's
+# constructors, e.g. !!timestamp, !!bool and !!int on malformed scalars.
+YAML_READ_ERRORS = (yaml.YAMLError, ValueError, TypeError, AttributeError, LookupError,
+                    OverflowError, RecursionError)
+
+
 def load_manifest(job_dir: str | os.PathLike) -> dict | None:
     """读 job.yaml → dict;不存在/损坏/形状不对 → None(调用方一律按"不可读"降级)。
 
@@ -180,12 +192,12 @@ def load_manifest(job_dir: str | os.PathLike) -> dict | None:
     每个调用方都把 None 当"无 manifest",故解析异常在此统一兜成 None(同 load_profiles 口径)。
     """
     p = manifest_path(job_dir)
-    if not p.is_file():
-        return None
     try:
+        if not p.is_file():
+            return None
         with open(p, 'r', encoding='utf-8') as f:
-            data = yaml.safe_load(f)
-    except (yaml.YAMLError, OSError, UnicodeDecodeError):
+            data = yaml.load(f, Loader=_ManifestLoader)
+    except (OSError, *YAML_READ_ERRORS):
         return None
     return data if isinstance(data, dict) else None
 

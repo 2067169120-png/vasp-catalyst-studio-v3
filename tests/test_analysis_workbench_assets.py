@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import re
+import inspect
 import json
+import re
 from pathlib import Path
 
 from tests.test_workspace_runtime_assets import _run_node
@@ -354,14 +355,12 @@ def test_registry_directly_loads_capabilities_that_share_a_semantic_route():
 def test_next_calculation_card_is_read_only_and_has_no_execution_control():
     html = _source("index.html")
     script = _source("analysis-workbench.js")
-    backend = (ASSETS.parent / "api.py").read_text(encoding="utf-8")
+    from vcstudio.gui_web.api import Api
     renderer = re.search(
         r"function renderNextCalculation\(view\) \{(.*?)\n  \}\n\n",
         script, re.S,
     ).group(1)
-    draft_bridge = backend.split(
-        "def analysis_workbench_next_intent", 1)[1].split(
-            "def analysis_workbench_bootstrap", 1)[0]
+    draft_bridge = inspect.getsource(Api.analysis_workbench_next_intent)
 
     assert 'id="aw-next-calculation"' in html
     assert 'data-i18n="analysis.next.title"' in html

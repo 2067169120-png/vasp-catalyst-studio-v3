@@ -444,11 +444,11 @@
   function renderMethodRecipeCatalog() {
     const catalog = State.methodRecipe.catalog;
     if (!catalog) return;
+    const system = val('mr-system');
     const task = $('mr-task');
     const selectedTask = task ? task.value : '';
     if (task) {
       task.replaceChildren();
-      const system = val('mr-system');
       (catalog.tasks || []).filter(item => (item.systems || []).indexOf(system) >= 0).forEach(item => {
         const option = document.createElement('option');
         option.value = item.key;
@@ -474,9 +474,8 @@
         option.textContent = mrEnglish() ? item.label_en : item.label_zh;
         policy.appendChild(option);
       });
-      if (Array.from(policy.options).some(option => option.value === selectedPolicy)) {
-        policy.value = selectedPolicy;
-      }
+      policy.value = Array.from(policy.options).some(option => option.value === selectedPolicy)
+        ? selectedPolicy : '';
     }
   }
 
@@ -1555,6 +1554,7 @@
   window.Generate = { reload: () => refreshPreview(), useMolecule,
     selectEngine: async key => { await loadEngines(); return selectEngine(key); },
     methodRecipe: {
+      reloadCatalog: loadMethodRecipeCatalog,
       collectDraft: collectMethodRecipeDraft,
       preview: previewMethodRecipe,
       confirm: confirmMethodRecipe,

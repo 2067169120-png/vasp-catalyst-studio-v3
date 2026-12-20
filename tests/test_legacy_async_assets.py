@@ -122,12 +122,39 @@ def test_stale_async_job_selection_cannot_publish_over_newer_context():
     assert by_id.index('publishJobContextCleared()') < by_id.index('State.selected.clear()')
     page_events = _block(source, '// 切回作业页时刷新台账',
                          "if (document.readyState === 'loading')")
-    assert "if (e.detail.page === 'jobs') reload()" in page_events
+    jobs_event = _block(page_events, "if (e.detail.page === 'jobs')", "else State.selectionGeneration")
+    assert "reload();" in jobs_event
     assert 'else State.selectionGeneration += 1' in page_events
     assert "document.addEventListener('vcs:workspace-project'" in page_events
     assert "document.addEventListener('vcs:project-context'" in page_events
     assert 'State.selected.clear()' in page_events
     assert 'publishJobContextCleared()' in page_events
+
+
+def test_job_route_change_invalidates_pending_selection_and_reloads_current_page():
+    from tests.test_workspace_runtime_assets import _run_node
+
+    _run_node(r"""
+const pending = deferred();
+let reads = 0;
+VCS.call = async method => {
+  if (method === 'list_profiles') return {profiles:[]};
+  assert.equal(method,'list_jobs');
+  reads++;
+  return reads === 1 ? pending.promise : {jobs:[{id:'new',dir:'/new'}],stale:[]};
+};
+loadAsset(process.argv[1]);
+const first = Jobs.selectById('old');
+const go = page => document.dispatchEvent(new CustomEvent('vcs:page',{detail:{page}}));
+go('project');
+go('jobs');
+pending.resolve({jobs:[{id:'old',dir:'/old'}],stale:[]});
+assert.equal(await first,false);
+assert.equal(reads,2);
+assert.equal(Jobs.__test.State.rows[0].id,'new');
+assert.equal(Jobs.__test.State.selected.size,0);
+assert.ok(!trace.events.some(e=>e.type==='vcs:job-context' && e.detail.id==='old'));
+""", str(ASSETS / 'jobs.js'))
 
 
 def test_jobs_publish_clear_context_when_the_last_selected_row_is_removed():

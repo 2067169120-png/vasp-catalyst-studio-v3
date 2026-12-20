@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from xml.sax.saxutils import escape as xml_escape
 
+from vcstudio.shared.digests import sha256_file as _sha256_file
+
 
 BUNDLE_SCHEMA = "vcstudio.paper-report.bundle/v2"
 MODEL_SCHEMA = "vcstudio.paper-report.model/v2"
@@ -3448,14 +3450,6 @@ def _canonical_json_bytes(value: Any) -> bytes:
 
 def _sha256_json(value: Any) -> str:
     return hashlib.sha256(_canonical_json_bytes(value)).hexdigest()
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _file_record(path: Path, *, relative_path: str) -> dict:

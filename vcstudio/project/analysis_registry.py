@@ -62,7 +62,7 @@ _ANALYSES = (
         "category": "energy-stability",
         "label_zh": "吸附能与稳定性",
         "label_en": "Adsorption energy and stability",
-        "description_zh": "查看全部构型或每个物种的最稳/近简并构型。",
+        "description_zh": "查看全部构型，或仅查看各物种最稳定及近简并的构型。",
         "route": "analyze-energy",
         "page": "analysis-workbench",
         "task_keys": ["adsorption_project", "relax", "static"],

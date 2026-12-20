@@ -83,6 +83,7 @@ _DOCX_LATIN_FONT = "Cambria"
 _DOCX_CJK_FONT = "SimSun"
 _PDF_CID_FONT = "STSong-Light"
 _PDF_CJK_FONT = _PDF_CID_FONT
+_PDF_SYMBOL_FONT = "VCS-ScientificSymbols"
 _PDF_FONT_LOCK = threading.RLock()
 _PDF_LATIN_FONT = "Times-Roman"
 _PDF_LATIN_FONT_BOLD = "Times-Bold"
@@ -90,7 +91,7 @@ _PDF_LATIN_FONT_ITALIC = "Times-Italic"
 
 _CONTENT_WIDTH_DXA = 9360
 _TABLE_INDENT_DXA = 120
-_CELL_TOP_BOTTOM_DXA = 80
+_CELL_TOP_BOTTOM_DXA = 62
 _CELL_START_END_DXA = 120
 
 _HEADING_PREFIX_RE = {
@@ -257,6 +258,7 @@ def _normalize_block(block: Any, field: str) -> dict[str, Any]:
         return {
             "type": "figure",
             "path": block.get("path"),
+            "compact": block.get("compact") is True,
             "caption": _optional_text(block.get("caption")),
             "alt_text": _optional_text(block.get("alt_text")),
         }
@@ -338,7 +340,7 @@ def _normalize_widths(weights: Sequence[float]) -> list[int]:
 def _column_alignments(rows: list[list[str]], count: int) -> list[str]:
     alignments: list[str] = []
     for column_index in range(count):
-        values = [row[column_index] for row in rows if row[column_index].strip()]
+        values = [row[column_index] for row in rows if row[column_index].strip() not in {"", "—"}]
         if column_index > 0 and values and all(_NUMERIC_RE.match(value) for value in values):
             alignments.append("right")
         elif column_index > 0 and values and max(map(len, values)) <= 12:
@@ -521,8 +523,8 @@ def _configure_docx_styles(
     styles = document.styles
     style_specs = {
         "Normal": (11, "000000", False, 0, 6, 1.10),
-        "Title": (24, "0B2545", True, 0, 6, 1.0),
-        "Heading 1": (16, "2E74B5", True, 16, 8, 1.0),
+        "Title": (19, "0B2545", True, 0, 6, 1.0),
+        "Heading 1": (16, "2E74B5", True, 12, 6, 1.0),
         "Heading 2": (13, "2E74B5", True, 12, 6, 1.0),
         "Heading 3": (12, "1F4D78", True, 8, 4, 1.0),
         "Caption": (9, "4B5563", False, 4, 8, 1.0),
@@ -558,6 +560,7 @@ def _configure_docx_styles(
     for name in ("Heading 1", "Heading 2", "Heading 3", "Scientific Kicker"):
         styles[name].paragraph_format.keep_with_next = True
     styles["Title"].paragraph_format.keep_with_next = True
+    styles["Footer"].paragraph_format.tab_stops.clear_all()
     styles["Scientific Subtitle"].paragraph_format.keep_with_next = True
     styles["Caption"].paragraph_format.keep_together = True
     styles["Scientific Note"].paragraph_format.keep_together = True
@@ -784,10 +787,10 @@ def _set_docx_table_geometry(
             cell_width = cell_properties.get_or_add_tcW()
             cell_width.set(qn("w:type"), "dxa")
             cell_width.set(qn("w:w"), str(width))
-            _set_docx_cell_margins(cell_properties, OxmlElement, qn)
+            _set_docx_cell_margins(cell_properties, OxmlElement, qn, compact=len(widths) >= 6)
 
 
-def _set_docx_cell_margins(cell_properties: Any, OxmlElement: Any, qn: Any) -> None:
+def _set_docx_cell_margins(cell_properties: Any, OxmlElement: Any, qn: Any, *, compact: bool) -> None:
     margins = cell_properties.find(qn("w:tcMar"))
     if margins is None:
         margins = OxmlElement("w:tcMar")
@@ -795,8 +798,8 @@ def _set_docx_cell_margins(cell_properties: Any, OxmlElement: Any, qn: Any) -> N
     values = {
         "top": _CELL_TOP_BOTTOM_DXA,
         "bottom": _CELL_TOP_BOTTOM_DXA,
-        "start": _CELL_START_END_DXA,
-        "end": _CELL_START_END_DXA,
+        "start": 60 if compact else _CELL_START_END_DXA,
+        "end": 60 if compact else _CELL_START_END_DXA,
     }
     for side, value in values.items():
         element = margins.find(qn(f"w:{side}"))
@@ -843,7 +846,7 @@ def _set_docx_cell_text(
         "center": WD_ALIGN_PARAGRAPH.CENTER,
     }.get(alignment, WD_ALIGN_PARAGRAPH.LEFT)
     run = paragraph.add_run(text)
-    _set_docx_run_font(run, 9.5, bold=header)
+    _set_docx_run_font(run, 9, bold=header)
 
 
 def _add_docx_figure(
@@ -868,7 +871,7 @@ def _add_docx_figure(
             if native_width <= 0 or native_height <= 0:
                 raise ValueError("image has no usable dimensions")
             maximum_width = int(Inches(6.25))
-            maximum_height = int(Inches(5.8))
+            maximum_height = int(Inches(2.05 if block["compact"] else 5.8))
             scale = min(
                 maximum_width / native_width,
                 maximum_height / native_height,
@@ -877,6 +880,7 @@ def _add_docx_figure(
             paragraph = document.add_paragraph()
             paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
             paragraph.paragraph_format.keep_together = True
+            paragraph.paragraph_format.keep_with_next = True
             run = paragraph.add_run()
             shape = run.add_picture(
                 io.BytesIO(image_bytes),
@@ -896,7 +900,14 @@ def _add_docx_figure(
         )
 
     caption = _numbered_caption("Figure", number, block["caption"])
-    document.add_paragraph(caption, style="Caption")
+    paragraph = document.add_paragraph(caption, style="Caption")
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+
+def _packaged_fonts() -> Path:
+    from vcstudio.gui_web.resources import asset_dir
+
+    return asset_dir() / "fonts"
 
 
 def _register_pdf_cjk_font(pdfmetrics: Any, UnicodeCIDFont: Any, TTFont: Any) -> str:
@@ -921,7 +932,7 @@ def _register_pdf_cjk_font(pdfmetrics: Any, UnicodeCIDFont: Any, TTFont: Any) ->
         windows_root = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
         font_root = Path(windows_root) / "Fonts" if windows_root else None
         configured = str(os.environ.get("VCSTUDIO_REPORT_CJK_FONT") or "").strip()
-        packaged = Path(__file__).resolve().parents[1] / "gui_web" / "assets" / "fonts"
+        packaged = _packaged_fonts()
         candidates = [
             Path(configured).expanduser() if configured else None,
             packaged / "noto-serif-sc.ttf",
@@ -932,6 +943,8 @@ def _register_pdf_cjk_font(pdfmetrics: Any, UnicodeCIDFont: Any, TTFont: Any) ->
                 font_root / name
                 for name in ("simsun.ttc", "msyh.ttc", "simhei.ttf", "Deng.ttf")
             )
+        # wheel 和单文件 EXE 的字体名带有字重。系统无中文字体时优先使用随包子集。
+        candidates.append(packaged / "noto-sans-sc-400.ttf")
         for candidate in candidates:
             if candidate is None or not candidate.is_file():
                 continue
@@ -949,6 +962,16 @@ def _register_pdf_cjk_font(pdfmetrics: Any, UnicodeCIDFont: Any, TTFont: Any) ->
             pdfmetrics.registerFont(UnicodeCIDFont(_PDF_CID_FONT))
         _PDF_CJK_FONT = _PDF_CID_FONT
         return _PDF_CJK_FONT
+
+
+def _register_pdf_symbols(pdfmetrics: Any, TTFont: Any) -> None:
+    """Give math signs, Greek letters, subscripts and bullets their own Unicode map."""
+    with _PDF_FONT_LOCK:
+        if _PDF_SYMBOL_FONT not in pdfmetrics.getRegisteredFontNames():
+            font = _packaged_fonts() / "dejavu-sans-400.ttf"
+            if not font.is_file():
+                raise RuntimeError("PDF symbol font is missing. Check the installed web assets.")
+            pdfmetrics.registerFont(TTFont(_PDF_SYMBOL_FONT, str(font)))
 
 
 def _build_pdf(model: dict[str, Any], path: Path) -> None:
@@ -979,6 +1002,7 @@ def _build_pdf(model: dict[str, Any], path: Path) -> None:
         ) from exc
 
     _register_pdf_cjk_font(pdfmetrics, UnicodeCIDFont, TTFont)
+    _register_pdf_symbols(pdfmetrics, TTFont)
 
     palette = {
         "blue": colors.HexColor("#2E74B5"),
@@ -1038,19 +1062,19 @@ def _build_pdf(model: dict[str, Any], path: Path) -> None:
                 story.append(Paragraph(_pdf_text(block["text"]), styles["Note"]))
             elif block_type in {"bullets", "numbered"}:
                 items = [
-                    ListItem(
-                        Paragraph(_pdf_text(item), styles["ListBody"]),
-                        leftIndent=0,
-                    )
+                    ListItem(Paragraph(_pdf_text(item), styles["ListBody"]))
                     for item in block["items"]
                 ]
                 if items:
                     list_options = {
                         "bulletType": "bullet" if block_type == "bullets" else "1",
-                        "leftIndent": 36,
-                        "bulletFontName": _PDF_LATIN_FONT,
-                        "bulletFontSize": 9,
-                        "bulletOffsetY": 1,
+                        "leftIndent": 22,
+                        "bulletDedent": 7,
+                        "bulletAlign": "right",
+                        "bulletColor": palette["ink"],
+                        "bulletFontName": _PDF_SYMBOL_FONT,
+                        "bulletFontSize": 10,
+                        "bulletOffsetY": -1,
                         "spaceAfter": 8,
                     }
                     if block_type == "numbered":
@@ -1283,7 +1307,7 @@ def _pdf_styles(
         "TableHeader": ParagraphStyle(
             "ScientificTableHeader",
             fontName=_PDF_LATIN_FONT_BOLD,
-            fontSize=9.5,
+            fontSize=9,
             leading=11,
             alignment=TA_CENTER,
             spaceBefore=0,
@@ -1293,7 +1317,7 @@ def _pdf_styles(
         "TableBodyLeft": ParagraphStyle(
             "ScientificTableBodyLeft",
             fontName=_PDF_LATIN_FONT,
-            fontSize=9.5,
+            fontSize=9,
             leading=11,
             alignment=TA_LEFT,
             spaceBefore=0,
@@ -1303,7 +1327,7 @@ def _pdf_styles(
         "TableBodyCenter": ParagraphStyle(
             "ScientificTableBodyCenter",
             fontName=_PDF_LATIN_FONT,
-            fontSize=9.5,
+            fontSize=9,
             leading=11,
             alignment=TA_CENTER,
             spaceBefore=0,
@@ -1313,7 +1337,7 @@ def _pdf_styles(
         "TableBodyRight": ParagraphStyle(
             "ScientificTableBodyRight",
             fontName=_PDF_LATIN_FONT,
-            fontSize=9.5,
+            fontSize=9,
             leading=11,
             alignment=TA_RIGHT,
             spaceBefore=0,
@@ -1353,7 +1377,10 @@ def _pdf_table_flowables(
             rendered_row.append(Paragraph(_pdf_text(value), styles[style_name]))
         body.append(rendered_row)
 
-    widths = [width / 20 for width in block["widths_dxa"]]
+    # SimpleDocTemplate reserves another 6 pt on each side of its frame.
+    content_width = _CONTENT_WIDTH_DXA / 20
+    widths = [width / 20 * (1 - 12 / content_width) for width in block["widths_dxa"]]
+    padding = 3 if len(widths) >= 6 else 6
     table = Table(
         [header, *body],
         colWidths=widths,
@@ -1365,8 +1392,8 @@ def _pdf_table_flowables(
         ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#B7C1CC")),
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F2F4F7")),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), padding),
+        ("RIGHTPADDING", (0, 0), (-1, -1), padding),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]
@@ -1407,7 +1434,7 @@ def _pdf_figure_flowables(
         if width <= 0 or height <= 0:
             raise ValueError("image has no usable dimensions")
         maximum_width = 6.25 * 72
-        maximum_height = 5.8 * 72
+        maximum_height = (2.20 if block["compact"] else 5.8) * 72
         scale = min(maximum_width / width, maximum_height / height, 1.0)
         image = Image(
             io.BytesIO(image_bytes),
@@ -1470,8 +1497,8 @@ def _pdf_text(value: Any) -> str:
     fragments: list[str] = []
     for font_name, chunk in _pdf_font_runs(text):
         escaped = escape(chunk).replace("\n", "<br/>")
-        if font_name == _PDF_CJK_FONT:
-            fragments.append(f'<font name="{_PDF_CJK_FONT}">{escaped}</font>')
+        if font_name != _PDF_LATIN_FONT:
+            fragments.append(f'<font name="{font_name}">{escaped}</font>')
         else:
             fragments.append(escaped)
     return "".join(fragments)
@@ -1498,33 +1525,32 @@ def _fit_pdf_text(
 
 
 def _pdf_font_runs(text: str) -> list[tuple[str, str]]:
-    """Split text so CJK/non-WinAnsi glyphs use the registered CID font."""
+    """Keep Latin runs in the paragraph style and use actual glyph coverage for symbols."""
 
     if not text:
         return [(_PDF_LATIN_FONT, "")]
     runs: list[tuple[str, str]] = []
-    current_font = _PDF_CJK_FONT if _requires_pdf_cid(text[0]) else _PDF_LATIN_FONT
+    from reportlab.pdfbase import pdfmetrics
+
+    symbols = pdfmetrics.getFont(_PDF_SYMBOL_FONT).face.charToGlyph
+    current_font = _PDF_LATIN_FONT
     current: list[str] = []
     for character in text:
-        font = _PDF_CJK_FONT if _requires_pdf_cid(character) else _PDF_LATIN_FONT
-        if font != current_font and current:
-            runs.append((current_font, "".join(current)))
+        if character.isascii():
+            font = _PDF_LATIN_FONT
+        elif symbols.get(ord(character)):
+            font = _PDF_SYMBOL_FONT
+        else:
+            font = _PDF_CJK_FONT
+        if font != current_font:
+            if current:
+                runs.append((current_font, "".join(current)))
             current = []
             current_font = font
         current.append(character)
     if current:
         runs.append((current_font, "".join(current)))
     return runs
-
-
-def _requires_pdf_cid(character: str) -> bool:
-    if character in "\r\n\t":
-        return False
-    try:
-        character.encode("cp1252")
-    except UnicodeEncodeError:
-        return True
-    return False
 
 
 def _pdf_mixed_width(text: str, font_size: float, pdfmetrics: Any) -> float:

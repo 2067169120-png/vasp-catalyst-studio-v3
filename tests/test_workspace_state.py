@@ -374,6 +374,7 @@ def test_draft_reference_metadata_is_fail_closed(tmp_path, ref, message):
      "view": "analyze-references"},
     {"hash": "#/prepare/preflight", "area": "prepare", "view": "prepare-preflight"},
     {"hash": "#/jobs?status=need", "area": "run", "view": "run-jobs"},
+    {"hash": "#/jobs?status=attention", "area": "run", "view": "run-jobs"},
     {"hash": "#/jobs?status=need&cluster=gpu-a", "area": "run", "view": "run-jobs"},
     {"hash": "#/jobs?cluster=%E4%B8%8A%E6%B5%B7+%E8%B6%85%E7%AE%97",
      "area": "run", "view": "run-jobs"},
@@ -474,7 +475,7 @@ def _api_for_context(tmp_path, *, selected=True, work_mode="lis", pipeline_ok=Tr
 
     api = Api(adsorption_mod=adsorption, manifest_mod=manifests,
               workspace_state_store=store)
-    api.pipeline_status = lambda: ({
+    api._pipeline_projection = lambda registry, *, manifests: ({
         "ok": True,
         "projects": [{
             "project_id": project_id, "name": "demo", "stage": "monitor",
@@ -554,6 +555,40 @@ def test_workspace_context_separates_intent_from_project_facts_and_redacts_paths
     assert api.workspace_context_get() == result
 
 
+def test_workspace_projection_shares_one_consistent_registry_and_manifest_read(tmp_path):
+    from collections import Counter
+
+    api, _, project_id = _api_for_context(tmp_path)
+    # Exercise production pipeline projection with an instrumented local provider.
+    del api._pipeline_projection
+    reads = Counter()
+
+    def observe(owner, attribute):
+        original = getattr(owner, attribute)
+
+        def counted(*args):
+            reads[attribute] += 1
+            return original(*args)
+
+        setattr(owner, attribute, counted)
+
+    observe(api._adsorption, 'list_projects')
+    observe(api._adsorption, 'load_project')
+    observe(api._manifest, 'load_manifest')
+    api._adsorption.delta_e_rows = lambda project: {}
+    api._canonical_report_status = lambda *_: {
+        'artifact_status': 'missing', 'scientific_status': 'diagnostic',
+    }
+    api._blocked_report_marker_current = lambda *_: False
+    for expected in (1, 2):
+        result = api.workspace_context()
+        assert result['ok'] and result['selection']['project_id'] == project_id
+        assert result['project']['selected_job']['state'] == 'RUNNING'
+        assert result['pipeline']['stage'] == 'monitor'
+        assert reads == {'list_projects': expected, 'load_project': expected,
+                         'load_manifest': expected}
+
+
 def test_workspace_public_text_redacts_general_absolute_paths_but_preserves_urls():
     message = (
         "failed at /mnt/research/a and /opt/tool/b; fallback /srv/cache/c; "
@@ -570,6 +605,12 @@ def test_workspace_public_text_redacts_general_absolute_paths_but_preserves_urls
     assert public.count("<local-path>") == 7
     assert "https://example.test/help/path" in public
     assert "#/jobs" in public
+
+
+def test_scientific_slash_is_preserved_with_local_paths_redacted():
+    message = "未设置有效气相/逐物种参考态；检查/项目/构型/job.yaml，或 /mnt/private/job"
+    assert Api._workspace_public_text(message) == (
+        "未设置有效气相/逐物种参考态；检查<local-path>，或 <local-path>")
 
 
 def test_workspace_runtime_reports_partial_sync_and_matching_activity(tmp_path):
@@ -646,6 +687,18 @@ def test_workspace_context_pipeline_failure_does_not_fall_back_to_generate(tmp_p
                for item in result["degraded"])
     assert any(item["kind"] == "selected_pipeline_unavailable"
                for item in result["degraded"])
+
+
+def test_ambiguous_selected_job_is_not_silently_rebound_to_another_member(tmp_path):
+    api, path, _ = _api_for_context(tmp_path)
+    project = api._adsorption.load_project(path)
+    source = api._manifest.load_manifest(project["members"]["clean_slab"])
+    project["members"]["configs"] = [str(tmp_path / "duplicate")]
+    api._manifest.load_manifest = lambda _: source
+    response = api.workspace_context()
+    assert response["ok"]
+    assert response["project"]["selected_job"] is None
+    assert any(item["kind"] == "selected_job_missing" for item in response["degraded"])
 
 
 def test_workspace_preferences_api_returns_stable_conflict_and_validation_envelopes(tmp_path):

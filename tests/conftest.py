@@ -29,6 +29,10 @@ def _isolate_user_config_dir(tmp_path, monkeypatch):
     对每个持有 user_config_dir 引用的模块逐个改绑;模块导入失败(缺可选依赖)则跳过,
     保证夹具本身足够健壮不拖垮整套。
     """
+    # Notebook rollback anchors and external-reference caches resolve LOCALAPPDATA
+    # directly. Subprocesses also need an isolated profile before importing config.
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+    monkeypatch.setenv('APPDATA', str(tmp_path / 'roaming'))
     d = tmp_path / 'vcstudio_cfg'
     d.mkdir(exist_ok=True)
     for mod_name in _USER_CONFIG_DIR_SEAMS:

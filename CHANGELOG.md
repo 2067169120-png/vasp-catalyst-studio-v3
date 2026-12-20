@@ -2,6 +2,20 @@
 
 ## [Unreleased] — V4.0.0
 
+### 工作台重构
+
+- 增加项目概览合并读取、本机台账刷新、部分不可读提示和按清单复核的失效条目清理。导入、吸附项目和快速准备支持一次批量登记，异常登记文件保留原内容。
+- 修复同名项目切换、旧报告预览残留、导入草稿复现、重复准备与跨批次勾选。补齐预检、批量、本机运行和波函数工具入口。取消操作核对原作业号与运行轮次。
+- 报告复核覆盖构型范围、逐物种参考以及跨项目版本历史。克隆项目与原项目的报告身份分离。
+- 修复诊断报告中数学减号与化学下标缺字、数值断行及参考作业路径泄露。旧项目仍可读取，新导入和快速准备的作业使用独立标识。
+
+- Web 接口按业务拆分，增加首页聚合读数和可执行的接口签名检查。新增只读 `vcs status`。
+- 首页和项目页支持快捷搜索、按项目 ID 查看作业、按运行轮次核对用量、按需展开研究检索。分析工具和报告历史可搜索，报告版本可选基准比较。
+- 输入文件采用暂存和逐文件替换，失败后逆序回滚。并发登记、作业互斥和中断恢复按操作记录核对。部分成功或回执不明的批次会保留逐项结果。
+- 项目切换会清除旧 ΔE 和报告显示。导入后的最终报告入口要求后端明确确认资格。冻结程序自检增加中文 PDF 文字与项目符号检查。
+
+### 早期验证记录
+
 V4.0.0 尚未发布，`v4.0.0` 标签也尚未创建。本节汇总当前 Unreleased 工作树中已实现的工作。2026-08-13 已完成本地最终门禁：免缓存完整 pytest 为 **3658 passed、5 skipped**（330.80 秒；15 条 ASE/NumPy 上游弃用警告），全仓 Ruff、actionlint 和 23 个第一方 JavaScript 文件的 `node --check` 均通过；PyInstaller `--full` 单文件构建成功。最终 EXE 为 **113,586,017 bytes（108.32 MiB）**，SHA-256 为 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`。
 
 V4.0.0 is not released, and the `v4.0.0` tag has not been created. This section records implemented work in the current Unreleased tree. The final local gates ran on 2026-08-13: cache-free full pytest completed with **3658 passed and 5 skipped** (330.80 s; 15 upstream ASE/NumPy deprecation warnings); full-repository Ruff, actionlint, and `node --check` for 23 first-party JavaScript files passed; and the PyInstaller `--full` one-file build succeeded. The final EXE is **113,586,017 bytes (108.32 MiB)**, SHA-256 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`.

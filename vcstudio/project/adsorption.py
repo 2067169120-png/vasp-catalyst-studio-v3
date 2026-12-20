@@ -9,7 +9,6 @@ results.energy_e0_eV 现读(单一真相源);**任一成员未 DONE 时绝不给
 from __future__ import annotations
 
 import csv
-import json
 import math
 import os
 import re
@@ -19,14 +18,12 @@ import time
 import uuid
 from pathlib import Path
 
-import yaml
-
 from vcstudio.cluster import diagnose, ledger
 from vcstudio.generate import methods_text, potcar
 from vcstudio.generate.incar_builder import parse_incar
 from vcstudio.generate.job_builder import build_job_dir
 from vcstudio.generate.poscar import parse_poscar_species, read_poscar
-from vcstudio.project import structure_identity
+from vcstudio.project import project_registry, structure_identity
 from vcstudio.shared import manifest as manifest_mod
 from vcstudio.shared.config import user_config_dir
 
@@ -734,7 +731,8 @@ def create_project(root: str | os.PathLike, name: str, *,
                    member_source_evidence: dict | None = None,
                    member_incar_patches: dict | None = None,
                    member_quartets: dict | None = None,
-                   member_input_bundles: dict | None = None) -> dict:
+                   member_input_bundles: dict | None = None,
+                   work_mode: str | None = None) -> dict:
     """批量生成 清洁表面 + 构型族 + (可选)气相参考,写 project.yaml 并登记台账。
 
     Returns:
@@ -1328,6 +1326,8 @@ def create_project(root: str | os.PathLike, name: str, *,
                 'configs': config_dirs,
             },
         }
+        if work_mode:
+            project['work_mode'] = work_mode
         if config_species is not None:
             project['config_species'] = config_species_out
             project['config_species_evidence'] = config_evidence_out
@@ -1374,16 +1374,14 @@ def create_project(root: str | os.PathLike, name: str, *,
             if stage_root is not None:
                 os.replace(stage_root, final_root)
                 published_atomically = True
-            for _member, job_dir, _warnings in generated:
-                published_job = _published(job_dir)
-                if ledger.register(published_job):
-                    registered_jobs.append(published_job)
+            registered_jobs = ledger.register_many([
+                _published(job_dir) for _member, job_dir, _warnings in generated])
             project_registered = register_project(ppath)
         except Exception:
             if project_registered:
                 unregister_project(ppath)
-            for job_dir in reversed(registered_jobs):
-                ledger.unregister(job_dir)
+            if registered_jobs:
+                ledger.unregister_many(registered_jobs)
             if published_atomically and final_root.exists():
                 shutil.rmtree(final_root, ignore_errors=True)
             raise
@@ -1429,24 +1427,12 @@ def _project_advisories(incar_path, config_dirs, ref_poscar, generated, lib_root
 
 
 def save_project(root: str | os.PathLike, project: dict) -> Path:
-    target = Path(root) / PROJECT_NAME
-    tmp = target.with_suffix('.yaml.tmp')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        yaml.safe_dump(project, f, allow_unicode=True, sort_keys=False)
-    os.replace(tmp, target)
-    return target
+    return project_registry.save_project(Path(root), project, registry=default_registry_path())
 
 
 def load_project(path: str | os.PathLike) -> dict | None:
     """path 可以是 project.yaml 或项目根目录。不存在/畸形 → None。"""
-    p = Path(path)
-    if p.is_dir():
-        p = p / PROJECT_NAME
-    if not p.is_file():
-        return None
-    with open(p, 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f)
-    return data if isinstance(data, dict) and data.get('members') else None
+    return project_registry.load_project(Path(path))
 
 
 # ── 项目注册表(与 ledger 同风格:只记路径) ───────────────────────────────────
@@ -1457,17 +1443,7 @@ def default_registry_path() -> Path:
 def register_project(project_yaml: str | os.PathLike,
                      path: str | os.PathLike | None = None) -> bool:
     target = Path(path) if path is not None else default_registry_path()
-    entry = str(Path(project_yaml).resolve())
-    items = list_projects(path=target)
-    if entry in items:
-        return False
-    items.append(entry)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix('.json.tmp')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump({'projects': items}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, target)
-    return True
+    return project_registry.update_registry(target, project_yaml, add=True)
 
 
 def unregister_project(project_yaml: str | os.PathLike,
@@ -1478,30 +1454,12 @@ def unregister_project(project_yaml: str | os.PathLike,
     失败时做事务回滚。
     """
     target = Path(path) if path is not None else default_registry_path()
-    entry = str(Path(project_yaml).resolve())
-    items = list_projects(path=target)
-    if entry not in items:
-        return False
-    items = [item for item in items if item != entry]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix('.json.tmp')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump({'projects': items}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, target)
-    return True
+    return project_registry.update_registry(target, project_yaml, add=False)
 
 
 def list_projects(path: str | os.PathLike | None = None) -> list:
     target = Path(path) if path is not None else default_registry_path()
-    if not target.is_file():
-        return []
-    try:
-        with open(target, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return []
-    items = data.get('projects') if isinstance(data, dict) else None
-    return [str(x) for x in items] if isinstance(items, list) else []
+    return project_registry.list_projects(target)
 
 
 # ── ΔE 汇总 ─────────────────────────────────────────────────────────────────

@@ -11,6 +11,7 @@ import copy
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -18,6 +19,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from vcstudio.shared import manifest as manifest_mod
 from vcstudio.shared.config import user_config_dir
@@ -28,7 +30,7 @@ _OWNERS_KEY = '_transaction_owners'
 _RECEIPTS_KEY = '_lifecycle_undo_receipts'
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 _HEX32 = re.compile(r'^[0-9a-f]{32}$')
-_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_PROCESS_LOCKS = WeakValueDictionary()
 _PROCESS_LOCKS_GUARD = threading.Lock()
 
 
@@ -114,23 +116,42 @@ def _mutation_lock(path: Path):
             yield
 
 
-def _projection_payload(raw: bytes) -> tuple[dict[str, object], list[str], dict[str, str]]:
-    """Strictly decode a lifecycle authority snapshot without repairing or discarding metadata."""
-    if not raw:
-        return {'job_dirs': []}, [], {}
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise LedgerProjectionError('jobs ledger contains a duplicate field')
+    return result
+
+
+def _finite_number(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise LedgerProjectionError('jobs ledger contains a non-finite number')
+    return number
+
+
+def _decode_ledger(raw: bytes) -> dict:
     try:
-        value = json.loads(raw.decode('utf-8'))
-    except (UnicodeError, json.JSONDecodeError) as exc:
+        value = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields,
+                           parse_constant=_finite_number, parse_float=_finite_number)
+    except (ValueError, RecursionError) as exc:
         raise LedgerProjectionError('jobs ledger is not valid UTF-8 JSON') from exc
     if not isinstance(value, dict) or not isinstance(value.get('job_dirs'), list):
         raise LedgerProjectionError('jobs ledger has an invalid schema')
+    return value
+
+
+def _projection_payload(raw: bytes) -> tuple[dict[str, object], list[str], dict[str, str]]:
+    """Strictly decode a lifecycle authority snapshot without repairing or discarding metadata."""
+    value = _decode_ledger(raw)
     dirs = value['job_dirs']
-    if any(not isinstance(item, str) or not item.strip() for item in dirs):
+    if any(not isinstance(item, str) or not item.strip() or '\0' in item for item in dirs):
         raise LedgerProjectionError('jobs ledger contains an invalid locator')
     raw_owners = value.get(_OWNERS_KEY, {})
     if not isinstance(raw_owners, dict):
         raise LedgerProjectionError('jobs ledger has invalid transaction owners')
-    if any(not isinstance(entry, str) or entry not in dirs
+    known_dirs = set(dirs)
+    if any(not isinstance(entry, str) or entry not in known_dirs
            or not isinstance(owner, str) or not _HEX64.fullmatch(owner)
            for entry, owner in raw_owners.items()):
         raise LedgerProjectionError('jobs ledger has invalid transaction owners')
@@ -164,16 +185,22 @@ def _projection_payload(raw: bytes) -> tuple[dict[str, object], list[str], dict[
                            and not _HEX64.fullmatch(str(item['original_owner'])))
                        for item in removed)):
             raise LedgerProjectionError('jobs ledger has invalid lifecycle receipts')
-    return copy.deepcopy(value), list(dirs), dict(raw_owners)
+    return value, list(dirs), dict(raw_owners)
 
 
 def _snapshot_unlocked(path: Path) -> dict[str, object]:
     try:
-        exists = path.is_file()
-        raw = path.read_bytes() if exists else b''
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise LedgerProjectionError('jobs ledger link target is missing') from None
+        exists, raw = False, b''
+        payload, dirs, owners = {'job_dirs': []}, [], {}
     except OSError as exc:
         raise LedgerProjectionError('jobs ledger could not be read') from exc
-    payload, dirs, owners = _projection_payload(raw)
+    else:
+        exists = True
+        payload, dirs, owners = _projection_payload(raw)
     return {
         'path': str(path.resolve(strict=False)), 'exists': exists, 'raw': raw,
         'payload': payload, 'job_dirs': dirs, 'owners': owners,
@@ -186,53 +213,45 @@ def _entry_key(value: str | os.PathLike) -> str:
     return os.path.normcase(os.path.realpath(os.path.abspath(expanded)))
 
 
-def _validated_entries(values, *, field: str) -> list[str]:
+def _entry_index(values, *, field: str) -> dict[str, str]:
+    """对本次读取的每个路径仅解析一次，保留原始拼写和台账顺序。"""
     if not isinstance(values, (list, tuple)) or any(
             not isinstance(item, str) or not item.strip() for item in values):
         raise LedgerProjectionError(f'{field} contains an invalid locator')
-    keys: set[str] = set()
-    result = []
+    index = {}
     for item in values:
         key = _entry_key(item)
-        if key in keys:
+        if key in index:
             raise LedgerProjectionError(f'{field} contains duplicate locators')
-        keys.add(key)
-        result.append(item)
-    return result
+        index[key] = item
+    return index
 
 
-def _merge_entry_delta(current_payload: dict[str, object], from_entries: list[str],
-                       to_entries: list[str], *, restored_owners: dict[str, str] | None = None
-                       ) -> dict[str, object]:
-    """Apply one list delta to current authority while preserving unrelated paths and metadata."""
-    current = _validated_entries(current_payload.get('job_dirs'), field='current ledger')
-    from_by_key = {_entry_key(item): item for item in from_entries}
-    to_by_key = {_entry_key(item): item for item in to_entries}
-    removed = set(from_by_key) - set(to_by_key)
-    added = [item for item in to_entries if _entry_key(item) not in from_by_key]
-    merged = [item for item in current if _entry_key(item) not in removed]
-    merged_keys = {_entry_key(item) for item in merged}
-    for item in added:
-        key = _entry_key(item)
-        if key not in merged_keys:
-            merged.append(item)
-            merged_keys.add(key)
+def _merge_entry_delta(current, base, projected, transaction_id):
+    """基于三份有序索引计算实际变更；保留并发写入的条目与扩展字段。"""
+    existing = _entry_index(current['job_dirs'], field='current ledger')
+    removed = base.keys() - projected.keys()
+    owners = dict(current['owners'])
+    removed_entries = [item for key, item in existing.items() if key in removed]
+    if any(item in owners for item in removed_entries):
+        raise LedgerProjectionError(
+            'lifecycle projection cannot remove a transaction-owned ledger entry')
 
-    raw_owners = current_payload.get(_OWNERS_KEY, {})
-    owners = dict(raw_owners) if isinstance(raw_owners, dict) else {}
-    exact_entries = set(merged)
-    owners = {entry: owner for entry, owner in owners.items() if entry in exact_entries}
-    for entry, owner in (restored_owners or {}).items():
-        if entry in exact_entries and entry not in owners:
-            owners[entry] = owner
-
-    updated = copy.deepcopy(current_payload)
-    updated['job_dirs'] = merged
+    new_entries = [
+        item for key, item in projected.items() if key not in base and key not in existing
+    ]
+    retained = [item for key, item in existing.items() if key not in removed]
+    owner = _lifecycle_owner_id(transaction_id)
+    owners.update(dict.fromkeys(new_entries, owner))
+    updated = copy.deepcopy(current['payload'])
+    updated['job_dirs'] = retained + new_entries
     if owners:
         updated[_OWNERS_KEY] = owners
     else:
         updated.pop(_OWNERS_KEY, None)
-    return updated
+    actual_added = [{'entry': item, 'expected_owner': owner} for item in new_entries]
+    actual_removed = [{'entry': item, 'original_owner': None} for item in removed_entries]
+    return updated, actual_added, actual_removed
 
 
 def _payload_semantic_sha256(payload: dict[str, object]) -> str:
@@ -265,12 +284,13 @@ def render_projection(payload: dict[str, object], entries) -> bytes:
     """Render a journal projection while retaining only owners whose entries remain present."""
     if not isinstance(payload, dict):
         raise LedgerProjectionError('base ledger payload is invalid')
-    projected = _validated_entries(entries, field='projected ledger')
+    projected = list(_entry_index(entries, field='projected ledger').values())
     # Reuse the strict decoder so malformed owner metadata can never be normalized away.
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode('utf-8')
     current_payload, _dirs, owners = _projection_payload(encoded)
     current_payload['job_dirs'] = projected
-    retained = {entry: owner for entry, owner in owners.items() if entry in projected}
+    projected_set = set(projected)
+    retained = {entry: owner for entry, owner in owners.items() if entry in projected_set}
     if retained:
         current_payload[_OWNERS_KEY] = retained
     else:
@@ -279,28 +299,12 @@ def render_projection(payload: dict[str, object], entries) -> bytes:
         current_payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode('utf-8')
 
 
-def _load_state(path: Path) -> tuple[list[str], dict[str, str]]:
-    if not path.is_file():
-        return [], {}
-    try:
-        with path.open('r', encoding='utf-8') as handle:
-            data = json.load(handle)
-    except (json.JSONDecodeError, OSError):
-        return [], {}
-    raw_dirs = data.get('job_dirs') if isinstance(data, dict) else None
-    dirs = [str(item) for item in raw_dirs] if isinstance(raw_dirs, list) else []
-    raw_owners = data.get(_OWNERS_KEY) if isinstance(data, dict) else None
-    owners = {
-        str(entry): str(owner)
-        for entry, owner in (raw_owners.items() if isinstance(raw_owners, dict) else [])
-        if str(entry) in dirs and _HEX64.fullmatch(str(owner))
-    }
-    return dirs, owners
-
-
 def _load_raw(path: Path) -> list:
-    """Backward-compatible internal helper used by older tests/callers."""
-    return _load_state(path)[0]
+    """Legacy display-only fallback. Never feed this result into a mutation."""
+    try:
+        return _snapshot_unlocked(path)['job_dirs']
+    except LedgerProjectionError:
+        return []
 
 
 def _fsync_directory(path: Path) -> None:
@@ -337,7 +341,7 @@ def _save_payload(path: Path, payload: dict[str, object]) -> None:
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
             handle.write('\n')
             handle.flush()
             os.fsync(handle.fileno())
@@ -347,26 +351,31 @@ def _save_payload(path: Path, payload: dict[str, object]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _save_state(path: Path, dirs: list[str], owners: dict[str, str]) -> None:
-    try:
-        payload = _snapshot_unlocked(path)['payload']
-    except LedgerProjectionError:
-        # Preserve the longstanding self-heal behavior for malformed user ledgers.  Strict
-        # lifecycle projection APIs never take this recovery path.
-        payload = {'job_dirs': []}
-    payload['job_dirs'] = dirs
-    retained = {entry: owner for entry, owner in owners.items() if entry in dirs}
-    if retained:
-        payload[_OWNERS_KEY] = retained
-    else:
-        payload.pop(_OWNERS_KEY, None)
-    _prune_receipt_additions(payload, dirs)
-    _save_payload(path, payload)
+@contextmanager
+def _edit_state(path: Path):
+    """Read once while locked. Commit only changed state, never a fallback empty ledger."""
+    with _mutation_lock(path):
+        snapshot = _snapshot_unlocked(path)
+        payload = snapshot['payload']
+        dirs, owners = snapshot['job_dirs'], snapshot['owners']
+        yield dirs, owners
+        if dirs == payload['job_dirs'] and owners == payload.get(_OWNERS_KEY, {}):
+            return
+        payload['job_dirs'] = dirs
+        if owners:
+            payload[_OWNERS_KEY] = owners
+        else:
+            payload.pop(_OWNERS_KEY, None)
+        _prune_receipt_additions(payload, dirs)
+        _save_payload(path, payload)
 
 
 def _save_raw(path: Path, dirs: list) -> None:
-    """Backward-compatible helper; production mutations call it only while locked."""
-    _save_state(path, [str(item) for item in dirs], {})
+    """Legacy helper. Retain transaction owners for all surviving entries."""
+    with _edit_state(path) as (entries, owners):
+        entries[:] = [str(item) for item in dirs]
+        for entry in owners.keys() - set(entries):
+            owners.pop(entry)
 
 
 def projection_snapshot(path: str | os.PathLike | None = None) -> dict[str, object]:
@@ -384,10 +393,10 @@ def merge_projection(*, transaction_id: str, base_sha256: str,
         raise LedgerProjectionError('lifecycle transaction id is invalid')
     if not _HEX64.fullmatch(str(base_sha256)):
         raise LedgerProjectionError('base ledger hash is invalid')
-    base = _validated_entries(base_entries, field='base projection')
-    projected = _validated_entries(projected_entries, field='projected ledger')
     target = _ledger_path(path)
     with _mutation_lock(target):
+        base = _entry_index(base_entries, field='base projection')
+        projected = _entry_index(projected_entries, field='projected ledger')
         current = _snapshot_unlocked(target)
         existing_receipts = current['payload'].get(_RECEIPTS_KEY, {})
         if transaction_id in existing_receipts:
@@ -395,33 +404,8 @@ def merge_projection(*, transaction_id: str, base_sha256: str,
             result['cas_matched'] = current['sha256'] == str(base_sha256)
             result['undo_receipt'] = copy.deepcopy(existing_receipts[transaction_id])
             return result
-        removed = {_entry_key(item) for item in base} - {
-            _entry_key(item) for item in projected}
-        if any(_entry_key(entry) in removed for entry in current['owners']):
-            raise LedgerProjectionError(
-                'lifecycle projection cannot remove a transaction-owned ledger entry')
-        current_dirs = list(current['job_dirs'])
-        current_keys = {_entry_key(item) for item in current_dirs}
-        owners = dict(current['owners'])
-        lifecycle_owner = _lifecycle_owner_id(transaction_id)
-        actual_added = [
-            {'entry': item, 'expected_owner': lifecycle_owner}
-            for item in projected
-            if _entry_key(item) not in {_entry_key(value) for value in base}
-            and _entry_key(item) not in current_keys
-        ]
-        actual_removed = [
-            {'entry': item, 'original_owner': owners.get(item)}
-            for item in current_dirs if _entry_key(item) in removed
-        ]
-        updated = _merge_entry_delta(current['payload'], base, projected)
-        updated_owners = dict(updated.get(_OWNERS_KEY, {}))
-        for item in actual_added:
-            updated_owners[item['entry']] = lifecycle_owner
-        if updated_owners:
-            updated[_OWNERS_KEY] = updated_owners
-        else:
-            updated.pop(_OWNERS_KEY, None)
+        updated, actual_added, actual_removed = _merge_entry_delta(
+            current, base, projected, transaction_id)
         receipt = {
             'schema': 1, 'transaction_id': transaction_id,
             'actual_added': actual_added, 'actual_removed': actual_removed,
@@ -455,13 +439,14 @@ def rollback_projection(*, transaction_id: str,
             result['rolled_back'] = False
             return result
 
-        dirs = list(current['job_dirs'])
         owners = dict(current['owners'])
-        for item in receipt['actual_added']:
-            entry = item['entry']
-            if entry in dirs and owners.get(entry) == item['expected_owner']:
-                dirs = [value for value in dirs if value != entry]
-                owners.pop(entry, None)
+        removable = {
+            item['entry'] for item in receipt['actual_added']
+            if owners.get(item['entry']) == item['expected_owner']
+        }
+        dirs = [value for value in current['job_dirs'] if value not in removable]
+        for entry in removable:
+            owners.pop(entry, None)
         current_keys = {_entry_key(item) for item in dirs}
         for item in receipt['actual_removed']:
             entry = item['entry']
@@ -522,33 +507,40 @@ def release_projection_receipt(*, transaction_id: str,
 
 
 def list_dirs(path: str | os.PathLike | None = None) -> list:
-    return _load_state(_ledger_path(path))[0]
+    return _load_raw(_ledger_path(path))
+
+
+def register_many(directories, path: str | os.PathLike | None = None) -> list[str]:
+    """Append a whole import once and return exactly the entries added by this call."""
+    if not isinstance(directories, (list, tuple)):
+        raise ValueError('Expected a list of job directories.')
+    requested = {}
+    for directory in directories:
+        if not os.fspath(directory).strip():
+            raise ValueError('Empty job directory.')
+        entry = _canonical_entry(directory)
+        requested.setdefault(os.path.normcase(entry), entry)
+    with _edit_state(_ledger_path(path)) as (dirs, _owners):
+        known = {os.path.normcase(os.path.normpath(item)) for item in dirs}
+        added = [entry for key, entry in requested.items() if key not in known]
+        dirs.extend(added)
+        return added
 
 
 def register(job_dir: str | os.PathLike, path: str | os.PathLike | None = None) -> bool:
     """登记一个作业目录（绝对化、去重）。返回是否新增。"""
-    target = _ledger_path(path)
-    entry = _canonical_entry(job_dir)
-    with _mutation_lock(target):
-        dirs, owners = _load_state(target)
-        if entry in dirs:
-            return False
-        dirs.append(entry)
-        _save_state(target, dirs, owners)
-        return True
+    return bool(register_many([job_dir], path))
 
 
 def unregister(job_dir: str | os.PathLike, path: str | os.PathLike | None = None) -> bool:
     """移出登记（不动作业文件）。返回是否确有移除。"""
     target = _ledger_path(path)
     entry = _canonical_entry(job_dir)
-    with _mutation_lock(target):
-        dirs, owners = _load_state(target)
+    with _edit_state(target) as (dirs, owners):
         if entry not in dirs:
             return False
-        dirs = [item for item in dirs if item != entry]
+        dirs[:] = [item for item in dirs if item != entry]
         owners.pop(entry, None)
-        _save_state(target, dirs, owners)
         return True
 
 
@@ -558,8 +550,7 @@ def register_owned(job_dir: str | os.PathLike, transaction_id: str,
     target = _ledger_path(path)
     entry = _canonical_entry(job_dir)
     owner_id = _registration_owner_id(transaction_id)
-    with _mutation_lock(target):
-        dirs, owners = _load_state(target)
+    with _edit_state(target) as (dirs, owners):
         if entry in dirs:
             current_owner = owners.get(entry)
             if current_owner not in {None, owner_id}:
@@ -568,7 +559,6 @@ def register_owned(job_dir: str | os.PathLike, transaction_id: str,
             return {'added': owned, 'preexisting': not owned, 'owned': owned}
         dirs.append(entry)
         owners[entry] = owner_id
-        _save_state(target, dirs, owners)
         return {'added': True, 'preexisting': False, 'owned': True}
 
 
@@ -578,8 +568,7 @@ def registration_state(job_dir: str | os.PathLike, transaction_id: str,
     target = _ledger_path(path)
     entry = _canonical_entry(job_dir)
     owner_id = _registration_owner_id(transaction_id)
-    with _mutation_lock(target):
-        dirs, owners = _load_state(target)
+    with _edit_state(target) as (dirs, owners):
         present = entry in dirs
         owned = present and owners.get(entry) == owner_id
         return {'present': present, 'owned': owned, 'preexisting': present and not owned}
@@ -591,13 +580,11 @@ def unregister_owned(job_dir: str | os.PathLike, transaction_id: str,
     target = _ledger_path(path)
     entry = _canonical_entry(job_dir)
     owner_id = _registration_owner_id(transaction_id)
-    with _mutation_lock(target):
-        dirs, owners = _load_state(target)
+    with _edit_state(target) as (dirs, owners):
         if entry not in dirs or owners.get(entry) != owner_id:
             return False
-        dirs = [item for item in dirs if item != entry]
+        dirs[:] = [item for item in dirs if item != entry]
         owners.pop(entry, None)
-        _save_state(target, dirs, owners)
         return True
 
 
@@ -607,12 +594,10 @@ def release_registration_owner(job_dir: str | os.PathLike, transaction_id: str,
     target = _ledger_path(path)
     entry = _canonical_entry(job_dir)
     owner_id = _registration_owner_id(transaction_id)
-    with _mutation_lock(target):
-        dirs, owners = _load_state(target)
+    with _edit_state(target) as (dirs, owners):
         if entry not in dirs or owners.get(entry) != owner_id:
             return False
         owners.pop(entry, None)
-        _save_state(target, dirs, owners)
         return True
 
 
@@ -623,8 +608,7 @@ def ensure_registration_released(job_dir: str | os.PathLike, transaction_id: str
     target = _ledger_path(path)
     entry = _canonical_entry(job_dir)
     owner_id = _registration_owner_id(transaction_id)
-    with _mutation_lock(target):
-        dirs, owners = _load_state(target)
+    with _edit_state(target) as (dirs, owners):
         current_owner = owners.get(entry)
         if current_owner not in {None, owner_id}:
             raise RuntimeError('ledger entry is owned by another registration transaction')
@@ -634,8 +618,6 @@ def ensure_registration_released(job_dir: str | os.PathLike, transaction_id: str
             dirs.append(entry)
         if was_owned:
             owners.pop(entry, None)
-        if not was_present or was_owned:
-            _save_state(target, dirs, owners)
         return {
             'present': True,
             'owned': False,
@@ -645,10 +627,75 @@ def ensure_registration_released(job_dir: str | os.PathLike, transaction_id: str
         }
 
 
+def manifest_missing(directory: str | os.PathLike) -> bool:
+    """Only a confirmed absence may be passed to automatic stale-entry cleanup."""
+    try:
+        manifest_mod.manifest_path(directory).lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def unregister_many(directories: list[str], *, missing_only: bool = False,
+                    path: str | os.PathLike | None = None) -> int:
+    """Remove reviewed ledger entries in one write. Never delete job files.
+
+    A manual selection must still match in full. Cleanup can skip entries restored,
+    unregistered or claimed by a transaction since the confirmation was displayed.
+    Match the recorded strings directly so a changed link cannot redirect removal.
+    """
+    if (not isinstance(directories, (list, tuple)) or not directories
+            or any(not isinstance(d, str) or not os.path.isabs(d) or '\0' in d
+                   for d in directories) or len(set(directories)) != len(directories)):
+        raise ValueError('Expected a non-empty selection of unique job directories.')
+    requested = set(directories)
+    with _edit_state(_ledger_path(path)) as (dirs, owners):
+        eligible = requested.intersection(dirs).difference(owners)
+        if missing_only:
+            eligible = {d for d in eligible if manifest_missing(d)}
+        elif eligible != requested:
+            raise LedgerProjectionError('Job selection changed or is in use. Refresh the ledger.')
+        if eligible:
+            dirs[:] = [d for d in dirs if d not in eligible]
+        return len(eligible)
+
+
+def read_job_snapshot(path: str | os.PathLike | None = None) -> tuple[list, int]:
+    """读取一次台账，分别返回有效/确实缺失的条目和不可读条目数。"""
+    try:
+        raw = _ledger_path(path).read_bytes()
+    except FileNotFoundError:
+        return [], 0
+    except OSError as exc:
+        raise LedgerProjectionError('jobs ledger could not be read') from exc
+    data = _decode_ledger(raw)
+
+    rows, unreadable = [], 0
+    seen = set()
+    for directory in data['job_dirs']:
+        if (not isinstance(directory, str) or not directory.strip() or '\0' in directory
+                or not os.path.isabs(directory)):
+            unreadable += 1
+            continue
+        key = os.path.normcase(os.path.normpath(directory))
+        if key in seen:
+            unreadable += 1
+            continue
+        seen.add(key)
+        try:
+            loaded = manifest_mod.load_manifest(directory)
+            if loaded is None and not manifest_missing(directory):
+                unreadable += 1
+                continue
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            unreadable += 1
+            continue
+        rows.append((directory, loaded))
+    return rows, unreadable
+
+
 def load_all(path: str | os.PathLike | None = None) -> list:
-    """[(job_dir, manifest|None), …]；目录消失或无 job.yaml 时 manifest=None。"""
-    out = []
-    for directory in list_dirs(path):
-        loaded = manifest_mod.load_manifest(directory) if os.path.isdir(directory) else None
-        out.append((directory, loaded))
-    return out
+    """[(job_dir, manifest|None), …]；仅目录消失或无 job.yaml 时 manifest=None。"""
+    return read_job_snapshot(path)[0]

@@ -6,6 +6,8 @@ import os
 import sys
 import time
 
+import pytest
+
 from vcstudio.cluster import local_runner as lr
 
 
@@ -13,7 +15,8 @@ from vcstudio.cluster import local_runner as lr
 def test_wrap_cmd_posix():
     w = lr._wrap_cmd(['Multiwfn', 'mol.wfn'], 'posix')
     assert w[0] == 'sh' and w[1] == '-c'
-    assert 'echo $?' in w[2] and '.exit_code' in w[2] and 'Multiwfn' in w[2]
+    assert '"$@"' in w[2] and '.exit_code' in w[2]
+    assert w[4:] == ['Multiwfn', 'mol.wfn']
 
 
 def test_wrap_cmd_windows():
@@ -147,35 +150,25 @@ def test_cancel_no_runinfo(tmp_path):
     assert not r['ok'] and 'local_run.yaml' in r['error']
 
 
-def test_cancel_posix_killpg(tmp_path, monkeypatch):
-    lr._write_runinfo(str(tmp_path),
-                      {'pid': 4242, 'cmd': ['x'], 'log_file': 'l', 'started_at': 'now'})
-    killed = {}
-    monkeypatch.setattr(lr, '_is_windows', lambda: False)
+@pytest.mark.parametrize('windows', [False, True])
+@pytest.mark.parametrize('code', [None, 0, 7])
+def test_legacy_status_is_readable_but_cancel_never_signals(tmp_path, monkeypatch, windows, code):
+    lr._write_runinfo(str(tmp_path), {'pid': 4242, 'cmd': ['x'], 'started_at': 'now'})
+    if code is not None:
+        (tmp_path / lr.EXITCODE_NAME).write_text(f'{code}\n', encoding='utf-8')
+    calls = []
+    monkeypatch.setattr(lr, '_is_windows', lambda: windows)
+    monkeypatch.setattr(lr, '_pid_alive', lambda pid: True)
     monkeypatch.setattr(lr.os, 'getpgid', lambda pid: pid, raising=False)
-    monkeypatch.setattr(lr.os, 'killpg', lambda pg, sig: killed.setdefault('args', (pg, sig)),
-                        raising=False)
-    r = lr.cancel(str(tmp_path))
-    assert r['ok'] and killed['args'][0] == 4242
-
-
-def test_cancel_windows_taskkill(tmp_path, monkeypatch):
-    lr._write_runinfo(str(tmp_path),
-                      {'pid': 9001, 'cmd': ['x'], 'log_file': 'l', 'started_at': 'now'})
-    calls = {}
-    monkeypatch.setattr(lr, '_is_windows', lambda: True)
-
-    def fake_run(cmd, **kw):
-        calls['cmd'] = cmd
-
-        class P:
-            returncode = 0
-        return P()
-
-    monkeypatch.setattr(lr.subprocess, 'run', fake_run)
-    r = lr.cancel(str(tmp_path))
-    assert r['ok'] and calls['cmd'][:2] == ['taskkill', '/PID']
-    assert '9001' in calls['cmd'] and '/F' in calls['cmd']
+    monkeypatch.setattr(lr.os, 'killpg', lambda *args: calls.append(args), raising=False)
+    monkeypatch.setattr(lr.os, 'kill', lambda *args: calls.append(args))
+    monkeypatch.setattr(lr.subprocess, 'run', lambda *args, **kwargs: calls.append(args))
+    st = lr.status(str(tmp_path))
+    assert st['state'] == {None: 'RUNNING', 0: 'DONE', 7: 'FAILED'}[code]
+    assert st['exit_code'] == code
+    result = lr.cancel(str(tmp_path))
+    assert calls == []
+    assert not result['ok'] and result['error']
 
 
 # ── log_tail 末 20 行 ────────────────────────────────────────────────────────

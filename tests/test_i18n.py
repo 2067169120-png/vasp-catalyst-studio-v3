@@ -170,9 +170,19 @@ def test_scan_html_strings_dedup_preserves_order():
     assert got == ['仪表盘', '作业']
 
 
+def test_html_scan_ignores_code_comments_and_decodes_visible_entities():
+    text = (
+        '<style>.a>b{content:"非文案"}</style><!-- <b>注释</b> -->'
+        '<script>const a = \'<b>代码</b>\';</script>'
+        '<button aria-label="关闭 &amp; 保存">保存</button>'
+        '<div data-title="元数据">吸附能 &lt; 0</div>'
+    )
+    assert i18n.scan_html_strings(text) == ['关闭 & 保存', '保存', '吸附能 < 0']
+
+
 def test_scan_html_on_real_index_html_finds_known_labels():
     from pathlib import Path
     idx = Path(i18n.__file__).resolve().parents[1] / 'gui_web' / 'assets' / 'index.html'
     strings = i18n.scan_html_strings(idx.read_text(encoding='utf-8'))
-    for label in ('仪表盘', '生成输入', '分析', '作业', '集群', '设置'):
+    for label in ('研究工作台', '生成输入', '分析', '作业', '集群', '设置', '搜索作业'):
         assert label in strings, label

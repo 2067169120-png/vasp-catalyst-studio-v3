@@ -42,6 +42,7 @@
 
 .rex-head-actions,
 .rex-view-actions,
+.rex-scope,
 .rex-pager {
   align-items: center;
   display: flex;
@@ -117,6 +118,7 @@
 .rex-control-actions {
   align-items: flex-end;
   display: flex;
+  flex-wrap: wrap;
   gap: 7px;
   grid-column: span 2;
 }
@@ -134,6 +136,24 @@
 .rex-meta b {
   color: var(--ink);
 }
+
+.rex-scope {
+  justify-content: space-between;
+  padding: 8px 14px;
+  border-radius: 7px 7px 0 0;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-size: 12px;
+}
+
+.rex-scope, .rex-meta, .rex-alert, .rex-panel, .rex-empty {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rex-controls .ipt, .rex-view-bar .ipt { width: 100%; min-width: 0; }
+.rex-view-actions, .rex-control-actions { min-width: 0; }
+.rex-control-actions .btn, .rex-view-actions .btn { white-space: normal; }
 
 .rex-main {
   display: grid;

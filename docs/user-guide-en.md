@@ -27,7 +27,7 @@ The packaged application opens the current Web workbench. It requires the Micros
 ### Source installation
 
 ```powershell
-pip install -e ".[dev]"
+python -m pip install -e ".[gui,charts,mol,docs]"
 vcs gui
 ```
 
@@ -50,7 +50,7 @@ The legacy Tk UI is compatibility-only. It does not provide the current Web shel
 
 ## 2. Current information architecture
 
-The default Web interface has **7 top-level areas and 32 semantic routes**. Those routes reuse **11 ordinary physical workspace pages**; the AI Assistant opens as a drawer rather than another ordinary page.
+The default Web interface has **7 top-level areas and 35 semantic routes**. The routes share **12 workspace pages**. The AI Assistant opens in a drawer.
 
 | Area | Responsibilities |
 |---|---|
@@ -63,6 +63,32 @@ The default Web interface has **7 top-level areas and 32 semantic routes**. Thos
 | Environment | Clusters, local runner, dependencies, data paths, templates, and settings |
 
 A global project context connects Prepare, Run, Analyze, and Publish. Deep links, moved projects, unsupported routes, and unsaved edits are handled explicitly; the interface does not silently substitute another project or turn display state into scientific state.
+
+Press **Ctrl+K** (⌘K on macOS) to find a project or a page available in the active mode. Use the arrow keys to select a result, Enter to open it, and Escape to return.
+
+**Project runs** limits the ledger to the selected project ID. Projects with identical names stay separate. Use **View all jobs** to return to the full ledger. Search by name, project, task, role, engine or scheduler ID. All space-separated terms must match. Clearing the query restores the previous group expansion state.
+
+**Usage details** shows estimates for 7, 30 or 90 days. Each run counts in full when it ends in the chosen period. Active runs count up to now. Recorded requeue intervals are excluded. The table flags estimates based on submission time or the current cluster profile and lists incomplete records separately. Campaign spending and remaining budgets cover the entire campaign. Consult the scheduler for billing.
+
+**Research Explorer** loads on first expansion in Home or Project. Select **Current project only** to retain the project filter across edits, or **Remove project filter** to keep the other filters and search across projects. Check both bounds before applying a numeric range. Saved views contain filters, sorting and axes. Overwriting or deleting a view requires confirmation. If another session changed the view, inspect the current revision before trying again.
+
+In Analyze, search the method list by name or keyword. In Publish, search revision history by number, preset, date or hash, then select a baseline to compare revisions.
+
+### Inspect local jobs from the command line
+
+After installing the Python package, use the read-only status command. It does not contact a scheduler or submit work.
+
+```powershell
+vcs status --state FAILED --state UNCONVERGED --state NEEDS_HUMAN
+vcs status --project Pt --name OH --json
+vcs status --job-dir results/job1 --job-dir results/job2 --json
+```
+
+By default the command reads the local ledger. Use `--ledger FILE` for another ledger and the adjacent `projects.json`. Repeated `--job-dir` arguments bypass both registries. Exit codes are 0 for complete reads, 1 for unreadable records and 2 for invalid arguments. The JSON field `scientific_validation` always reads `not_checked`.
+
+**Refresh ledger** reads local files only. Use the cluster status query to contact a scheduler. A failed read leaves previous job rows available for inspection. Partial reads show the number of excluded entries, including in the usage summary. Before cleaning stale entries, check that the drive is mounted. Cleanup rechecks the reviewed list and skips restored or transaction-owned entries. It leaves job files on disk.
+
+**Import results** rechecks source files. Changing folders invalidates the previous review. Input-only jobs remain `CREATED`. **Review pending jobs** takes you to the new project's jobs for review. Quick preparation selects its own batch separately. If directories were created but registration failed, check the output folder and ledger before trying again.
 
 The Home **Resume Center** lists resumable settings, imports, and report-configuration drafts from the current session. It stores bounded draft references only; opening one still makes the owning component reload authoritative server state. A browser draft does not become a project fact, job status, or published revision. Explicitly saved settings and published reports are already durable and do not depend on Resume Center.
 
@@ -146,7 +172,9 @@ Run → Jobs supports single and batch submission, multi-server refresh, result 
 
 The nine-state `job.yaml` lifecycle records operational progress such as CREATED, SUBMITTED, and RUNNING. Submission is blocked before network access when the project, server, input, or capability contract is invalid.
 
-After selecting multiple jobs, the **Selection Tray** lists the entire selection. Jobs hidden by current status, cluster, or project filters remain counted and are called out explicitly. Expand **Batch Review** before Submit, Fetch, Continue, Cancel, or Remove. The page acquires an exclusive operation lock before confirmation can race with a second click. Submission, continuation, and cancellation also use server idempotency keys: retrying the same payload replays the recorded result, while an in-flight duplicate remains busy and cannot repeat the remote side effect. Long operations from Jobs, Project lifecycle, Analysis, and Publish share the global **Operation Queue**, with confirming/running/succeeded/failed states.
+The **Selection Tray** lists all selected jobs and counts those hidden by status, cluster or keyword filters. Entering **Project runs** drops selections outside that project. A shared reference appears with its role in each project and counts once in the global ledger.
+
+Expand **Batch Review** before Submit, Fetch, Continue, Cancel or Remove. An exclusive operation lock prevents a second click from starting the same batch. Duplicate requests retain confirmed results. When the remote outcome is unknown, check the scheduler and operation record before taking further action. Jobs, project migrations, analysis and report generation share the **Operation Queue**.
 
 Select **Check duplicate calculations**, or begin submission, to rebuild a bounded advisory index
 from the server ledger, authoritative `job.yaml` manifests, and current file hashes. The panel shows

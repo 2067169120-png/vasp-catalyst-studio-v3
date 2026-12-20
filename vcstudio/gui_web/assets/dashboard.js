@@ -1,5 +1,5 @@
 // dashboard.js — 仪表盘首页:作业状态汇总 / 最近活动 / 快捷入口 / 待办。
-// 纯前端组合现有桥方法(list_jobs / proj_list / list_profiles),不新增后端调用面。
+// dashboard_snapshot 提供作业计数、最近六条记录和本轮项目管线。
 // 只依赖 app.js 暴露的 VCS.*;全部插值走 VCS.esc;零 emoji;中文文案。
 'use strict';
 (function () {
@@ -7,14 +7,8 @@
   const tr = (key, fallback, params) => typeof VCS.t === 'function'
     ? VCS.t(key, params || {}, fallback) : fallback;
 
-  const QUEUE_STATES = ['QUEUED', 'SUBMITTED', 'UPLOADED'];
-  const NEED_STATES = ['FAILED', 'UNCONVERGED', 'NEEDS_HUMAN'];
   const PROJECT_IMPORT_DRAFT_ID = 'project-import';
   const CLUSTER_PROFILE_DRAFT_ID = 'cluster-profile';
-
-  function count(jobs, states) {
-    return jobs.filter(j => states.indexOf(j.state) >= 0).length;
-  }
 
   // 跳页统一经 VCS.navigate：workspace 壳层会在这里完成 hash、
   // 未保存拦截和旧页适配；不再依赖某个可见 nav link 存在。
@@ -23,30 +17,17 @@
   }
 
   async function openResultsImport() {
-    const out = await VCS.navigate('project', { source: 'dashboard-import-results' });
-    if (!out.ok) return;
     if (window.Project && typeof window.Project.openImport === 'function') {
       await window.Project.openImport();
       return;
     }
+    const out = await VCS.navigate('project', { source: 'dashboard-import-results' });
+    if (!out.ok) return;
     VCS.toast('请在“吸附能项目”中选择“导入整个文件夹”');
   }
 
   async function openInputsSubmit() {
-    const out = await navTo('jobs', { source: 'dashboard-submit-inputs' });
-    if (!out || !out.ok) return;
-    // 导航与手风琴初始化都是同步完成；下一帧聚焦到快速提交首步。
-    window.setTimeout(() => {
-      const card = $('quick-submit-card');
-      if (!card) return;
-      if (card.getAttribute('data-open') !== '1') {
-        const head = card.querySelector(':scope > .acc-h');
-        if (head) head.click();
-      }
-      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      const first = $('qs-add-dir');
-      if (first) first.focus();
-    }, 0);
+    return navTo('jobs', {source:'dashboard-submit-inputs', focusSelector:'#qs-add-dir'});
   }
 
   const ACTIONS = {
@@ -78,6 +59,34 @@
     wavefunction: ['波函数分析', 'Multiwfn / VMD 分析与可视化', () => navTo('wavefunction')],
   };
 
+  const ICON_PATHS = {
+    import: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+    build: 'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5m-9 5v10',
+    submit: 'm3 3 18 9-18 9 3-9-3-9Zm3 9h15',
+    track: 'M2 12h5l3-9 4 18 3-9h5',
+    analyze: 'M3 3v18h18M7 16l4-5 4 2 5-8',
+    queue: 'M12 7v5l3 2m6-2a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z',
+    success: 'm7.5 12 3 3 6-6M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z',
+    attention: 'M12 8v5m0 3v.5M10 4a2.3 2.3 0 0 1 4 0l8 14a2 2 0 0 1-2 3H4a2 2 0 0 1-2-3z',
+    next: 'M5 12h14m-6-6 6 6-6 6',
+    open: 'M6 18 18 6M7 6h11v11',
+    inbox: 'M4 5h16l2 10v5H2v-5L4 5Zm-2 10h6l2 2h4l2-2h6M8 9h8m-8 3h5',
+  };
+  const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON_PATHS[name]}"/></svg>`;
+  const cards = {
+    import_adsorption_results: ['import', 'import'],
+    lis_new: ['build', 'lis'],
+    submit_inputs: ['submit', 'inputs'],
+    continue_jobs: ['track', 'continue'],
+    analyze_vasp_result: ['analyze', 'analyze'],
+    new_structure: ['build', 'structure'],
+    choose_vasp_task: ['build'],
+    build_molecule: ['build'],
+    gaussian_input: ['submit'],
+    wavefunction: ['analyze'],
+    selected_calculation: ['build'],
+  };
+
   let startRenderVersion = 0;
 
   async function renderStartActions(sc) {
@@ -95,23 +104,13 @@
       if (task) {
         const route = VCS.calculationRoute && VCS.calculationRoute(active, sc);
         const isEnglish = VCS.i18n && VCS.i18n.lang === 'en';
-        const verb = route && route.page === 'project'
-          ? tr('dashboard.action.open_result_tool', '打开结果工具')
-          : tr('dashboard.action.start_preparing', '开始准备');
-        const engine = String(VCS.activeEngine || 'vasp').toUpperCase();
+        const isResult = route && route.page === 'project';
         const taskName = isEnglish ? (task.name_en || task.key) : (task.name_zh || task.key);
-        const requires = isEnglish
-          ? (task.requires_en || 'Follow the task-specific input requirements')
-          : (task.requires || '按提示准备输入');
-        const outputs = isEnglish
-          ? (task.outputs_en || 'calculation results') : (task.outputs || '计算结果');
+        const engine = String(VCS.activeEngine || 'vasp').toUpperCase();
         ACTIONS.selected_calculation = [
-          tr('dashboard.action.selected_title', '{verb}：{engine} · {task}', {
-            verb, engine, task: taskName,
-          }),
-          tr('dashboard.action.selected_contract', '{requires} → {outputs}', {
-            requires, outputs,
-          }),
+          isResult ? tr('dashboard.actions.task_result', '打开{task}', { task: taskName })
+            : tr('dashboard.actions.task', '准备{task}', { task: taskName }),
+          tr('dashboard.actions.selected_text', '{engine} · 当前计算类型', { engine }),
           () => VCS.openCalculation
             ? VCS.openCalculation(active, { source: 'dashboard-selected-calculation' })
             : navTo((route && route.page) || 'generate'),
@@ -120,57 +119,57 @@
           .filter(k => ACTIONS[k]);
       }
     }
-    box.innerHTML = keys.map((key, i) => {
-      const a = ACTIONS[key];
-      return `<button class="start-action${i < 2 ? ' primary' : i > 2 ? ' quiet' : ''}" data-action="${VCS.esc(key)}">` +
-        `<b>${VCS.esc(a[0])}</b><span>${VCS.esc(a[1])}</span></button>`;
+    box.innerHTML = keys.map(key => {
+      const [label, detail] = ACTIONS[key];
+      const [symbol, keyName] = cards[key] || ['build'];
+      const titleKey = key === 'lis_new' ? 'lis_new' : keyName;
+      const prefix = 'dashboard.actions.';
+      const heading = titleKey ? tr(prefix + titleKey, label) : label;
+      const description = keyName ? tr(prefix + keyName + '_text', detail) : detail;
+      return `<button type="button" class="start-action" data-action="${VCS.esc(key)}">` +
+        `<span class="studio-action-icon">${icon(symbol)}</span>` +
+        `<span class="studio-action-text"><b>${VCS.esc(heading)}</b>` +
+        `<span>${VCS.esc(description)}</span></span>${icon('open')}</button>`;
     }).join('');
-    const title = document.querySelector('#db-start-here .start-copy h2');
-    const sub = document.querySelector('#db-start-here .start-copy p');
-    if (title) title.textContent = sc.key === 'lis' && active === 'adsorption_project'
-      ? '这次要导入结果，还是开始新的吸附计算？' :
-      sc.key === 'molecular' ? '这次从分子结构、Gaussian 输入还是已有任务开始？' :
-        active ? '按本次计算类型继续' : '这次从哪一步开始？';
-    if (sub) {
-      const scenarioName = VCS.i18n && VCS.i18n.lang === 'en'
-        ? (sc.name_en || sc.key) : (sc.name || sc.key);
-      sub.textContent = tr('dashboard.scenario.summary',
-        '当前工作模式：{scenario}。这里只保留本次需要的入口，可随时在设置中切换。', {
-          scenario: scenarioName,
-        });
-    }
+    const mode = $('db-current-mode');
+    if (mode) mode.textContent = (VCS.i18n.lang === 'en' && sc.name_en) || sc.name || sc.key;
   }
 
   // ── 卡片 1:状态汇总大数字(点击跳作业页) ─────────────────────────────────
-  function renderNums(jobs) {
+  function renderNums(counts) {
     const box = $('db-nums');
     if (!box) return;
     const items = [
-      ['run', '运行中', count(jobs, ['RUNNING'])],
-      ['q', '排队中', count(jobs, QUEUE_STATES)],
-      ['ok', '已完成', count(jobs, ['DONE'])],
-      ['fail', '需处理', count(jobs, NEED_STATES)],
+      ['run', tr('dashboard.jobs.running', '运行中'), counts ? counts.running : '—', 'track', 'run'],
+      ['q', tr('dashboard.jobs.queued', '排队中'), counts ? counts.queued : '—', 'queue', 'queue'],
+      ['ok', tr('dashboard.jobs.done', '已完成'), counts ? counts.done : '—', 'success', 'done'],
+      ['fail', tr('dashboard.jobs.attention', '需处理'), counts ? counts.need : '—', 'attention', 'attention'],
     ];
-    box.innerHTML = items.map(([cls, label, n]) => {
+    box.innerHTML = items.map(([cls, label, n, symbol, filter]) => {
       const aria = tr('dashboard.jobs.summary_aria', '{label} {count}，查看作业页', {
         label, count: n,
       });
       const title = tr('dashboard.jobs.open', '查看作业页');
       return `<div class="db-num ${cls}" data-goto="jobs" role="link" tabindex="0" ` +
-        `aria-label="${VCS.esc(aria)}" title="${VCS.esc(title)}">` +
-        `<b>${n}</b><span>${VCS.esc(label)}</span></div>`;
+        `data-status="${filter}" aria-label="${VCS.esc(aria)}" title="${VCS.esc(title)}">` +
+        `<span class="studio-status-icon">${icon(symbol)}</span><span>${VCS.esc(label)}</span>` +
+        `<b>${n}</b>${icon('next')}</div>`;
     }).join('');
   }
 
-  // ── 卡片 2:最近活动(按更新时间倒序取前 6 个作业;体系名加元素徽章) ─────────
-  function renderRecent(jobs) {
+  // 最近六个作业由后端按更新时间返回。
+  function renderRecent(rows, labels) {
     const box = $('db-recent');
     if (!box) return;
-    const rows = jobs.slice()
-      .sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))
-      .slice(0, 6);
+    if (!rows) {
+      box.innerHTML = '<div class="db-empty">' + VCS.esc(unavailableText()) + '</div>';
+      return;
+    }
     if (!rows.length) {
-      box.innerHTML = '<div class="db-empty">还没有纳管的作业 — 从「生成输入」开始</div>';
+      box.innerHTML = '<div class="studio-empty">' + icon('inbox') +
+        '<b>' + VCS.esc(tr('dashboard.jobs.recent_empty', '暂无作业记录')) + '</b>' +
+        '<span>' + VCS.esc(tr('dashboard.jobs.recent_help',
+          '生成输入或导入计算结果后，最近更新的作业会显示在这里。')) + '</span></div>';
       return;
     }
     box.innerHTML = rows.map(r => {
@@ -180,12 +179,12 @@
         name, state,
       });
       return `<div class="db-row" data-goto="jobs" role="link" tabindex="0" ` +
-        `aria-label="${VCS.esc(aria)}" title="${VCS.esc(tr('dashboard.jobs.open', '查看作业页'))}">` +
+        `data-recent-id="${VCS.esc(r.id || '')}" aria-label="${VCS.esc(aria)}" title="${VCS.esc(tr('dashboard.jobs.open', '查看作业页'))}">` +
         VCS.elementBadge(r.name) +
-        `<span class="name">${VCS.esc(r.name)}</span>` +
-        (r.project ? `<span class="db-proj">${VCS.esc(r.project)}</span>` : '') +
+        `<span class="name" data-i18n-raw>${VCS.esc(name)}</span>` +
+        (r.project ? `<span class="db-proj" data-i18n-raw>${VCS.esc(labels?.get(r.project_id) || r.project)}</span>` : '') +
         '<span class="sp"></span>' + VCS.pill(r.state) +
-        `<span class="db-time">${VCS.esc(r.updated || '')}</span></div>`;
+        `<span class="db-time" title="${VCS.esc(r.updated || '')}">${VCS.esc(activityTime(r.updated))}</span></div>`;
     }).join('');
   }
 
@@ -296,7 +295,7 @@
     const query = routeId === 'run-jobs' && filter ? { status: filter } : {};
     if (VCS.workspace && typeof VCS.workspace.navigateRoute === 'function') {
       return VCS.workspace.navigateRoute(routeId, {
-        query, source: 'dashboard-portfolio',
+        query, source: 'dashboard-portfolio', resetJobFilters: routeId === 'run-jobs',
       });
     }
     const fallback = routeId === 'run-jobs' ? 'jobs'
@@ -362,6 +361,14 @@
       `<b>发布门禁</b>${VCS.esc(gate.label)}</span></div>`;
   }
 
+  function activityTime(value) {
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '—';
+    return date.toLocaleString(VCS.i18n && VCS.i18n.lang === 'en' ? 'en-GB' : 'zh-CN',
+      { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+
   function shortTime(value) {
     if (!value) return '—';
     const d = new Date(value);
@@ -419,10 +426,12 @@
     }
     if (!rows.length) {
       box.innerHTML = portfolioStateMarkup('empty', []) +
-        '<div class="pl-empty">暂无吸附能项目 — 去「吸附能项目」新建一组</div>';
+        '<div class="pl-empty">' + VCS.esc(tr('dashboard.pipeline.new',
+          '还没有项目。可从输入文件开始，或导入已有结果。')) + '</div>';
       return;
     }
     const portfolioState = responseState === 'degraded' ? 'degraded' : 'ready';
+    const labels = VCS.workspace?.projectLabels?.(rows);
     box.innerHTML = portfolioStateMarkup(portfolioState, rows, err, metadata) + rows.map(p => {
       const stages = p.stages || ['generate', 'submit', 'monitor', 'recover', 'analysis', 'report_done'];
       const steps = stages.map((st, i) => {
@@ -433,17 +442,24 @@
         if (st === 'recover' && p.recover_round) lbl += ` ${p.recover_round}/3`;
         return `<div class="pl-step ${cls}"><span class="dot"></span><span class="lbl">${VCS.esc(lbl)}</span></div>`;
       }).join('');
-      const nextPage = p.stage_index <= 0 ? 'generate'
-        : (p.stage_index <= 3 ? 'jobs' : 'project');
+      const nextRoute = p.needs_human || ['submit', 'monitor', 'recover'].includes(p.stage)
+        ? 'project-runs' : 'project-overview';
+      const available = p.project_id && VCS.workspace &&
+        (!VCS.workspace.routeIsAvailable || VCS.workspace.routeIsAvailable(VCS.workspace.routes[nextRoute]));
       const reportState = pipelineReportStates(p);
       return '<div class="pl-proj">' +
         '<div class="pl-head">' +
         (p.needs_human ? '<span class="redflag" title="需人工介入"></span>' : '') +
         VCS.elementBadge(p.name) +
-        `<span class="nm">${VCS.esc(p.name || '(未命名)')}</span>` +
+        `<span class="nm" data-i18n-raw>${VCS.esc(labels?.get(p.project_id) || p.name ||
+          tr('workspace.context.unnamed', '未命名项目'))}</span>` +
         (p.profile ? `<span class="pl-cluster">${VCS.esc(p.profile)}</span>` : '') +
         `<span class="plcount">${p.done}/${p.total} DONE</span>` +
-        `<button class="btn quiet" data-goto="${nextPage}">继续下一步</button></div>` +
+        `<button type="button" class="btn quiet" data-pipeline-route="${nextRoute}" ` +
+        `data-project-id="${VCS.esc(p.project_id || '')}"${available ? '' : ' disabled'}>` +
+        VCS.esc(nextRoute === 'project-runs'
+          ? tr('project.overview.jobs', '查看项目作业')
+          : tr('workspace.route.project_overview', '项目概览')) + '</button></div>' +
         `<div class="pl-steps">${steps}</div>${reportState}</div>`;
     }).join('');
   }
@@ -486,31 +502,34 @@
   }
 
   // ── 卡片 4:待办(失效条目 / 需处理作业 / 未配置集群,各给一键跳转) ────────
-  function renderTodo(jobs, stale, profiles) {
+  function renderTodo(counts, stale, profiles, incomplete = false) {
     const box = $('db-todo');
     if (!box) return;
     const items = [];
-    const need = count(jobs, NEED_STATES);
+    const need = counts && counts.need;
     if (need) {
       items.push([tr('dashboard.todo.jobs',
-        '{count} 个作业需处理（失败 / 未收敛 / 需人工）', { count: need }), 'jobs', '去作业页']);
+        '{count} 个作业需处理（失败 / 未收敛 / 需人工）', { count: need }), 'jobs', '去作业页', 'attention']);
     }
-    if (stale.length) {
+    if (stale) {
       items.push([tr('dashboard.todo.stale',
-        '{count} 个失效台账条目待清理（目录或 job.yaml 已不存在）', { count: stale.length }),
+        '{count} 个失效台账条目待清理（目录或 job.yaml 已不存在）', { count: stale }),
         'jobs', '去清理']);
     }
-    if (!profiles.length) {
-      items.push(['尚未配置集群,无法提交作业', 'cluster', '去配置']);
+    if (profiles && !profiles.length) {
+      items.push([tr('dashboard.activity.setup', '配置集群后可提交远程作业'), 'cluster',
+        tr('dashboard.activity.setup_action', '配置集群')]);
     }
     if (!items.length) {
-      box.innerHTML = '<div class="db-empty">暂无待办,一切正常</div>';
+      box.innerHTML = counts && profiles && !incomplete
+        ? '<div class="db-empty">' + VCS.esc(tr('dashboard.activity.empty', '暂无待处理事项')) + '</div>'
+        : '<div class="db-empty">' + VCS.esc(unavailableText()) + '</div>';
       return;
     }
-    box.innerHTML = items.map(([txt, page, act]) =>
+    box.innerHTML = items.map(([txt, page, act, status]) =>
       `<div class="db-row"><span class="db-todo-txt">${VCS.esc(txt)}</span>` +
       `<span class="sp"></span>` +
-      `<button class="btn quiet" data-goto="${VCS.esc(page)}">${VCS.esc(act)}</button>` +
+      `<button class="btn quiet" data-goto="${VCS.esc(page)}" data-status="${status || ''}">${VCS.esc(act)}</button>` +
       '</div>').join('');
   }
 
@@ -656,44 +675,88 @@
   }
 
   // ── 取数 + 全量渲染(进页 / 启动时) ───────────────────────────────────────
-  async function refresh() {
-    renderPipeline(null, null, 'loading');
-    const [jr, pr, cr, sr, campr, runtime] = await Promise.all([
-      VCS.call('list_jobs'), VCS.call('proj_list'),
-      VCS.call('list_profiles'), VCS.call('pipeline_status'),
-      VCS.call('campaign_list'), VCS.call('pipeline_runtime_status')]);
-    const jobs = (jr && jr.jobs) || [];
-    const stale = (jr && jr.stale) || [];
-    const projects = (pr && pr.projects) || [];
-    const profiles = (cr && cr.profiles) || [];
-    // 任一取数带 error → 错误条如实呈现,绝不静默当 0
+  const unavailableText = () => tr('dashboard.data.unavailable', '数据暂不可用');
+
+  // 各来源独立降级。桥接异常可能含本机信息，不把原始异常写入界面。
+  async function readSource(method) {
+    try {
+      const result = await VCS.call(method);
+      if (result && typeof result === 'object') return result;
+    } catch (_) { /* 下方给出对应来源的本地化错误 */ }
+    return { error: unavailableText() };
+  }
+
+  function renderSnapshot([snapshot, cr, runtime], showRuntime) {
+    const campr = snapshot.campaigns || {};
+    const jr = snapshot.jobs || { error: snapshot.error || unavailableText() };
+    const pr = snapshot.projects || { error: snapshot.error || unavailableText() };
+    const sr = snapshot.pipeline || { error: snapshot.error || unavailableText() };
+    const profiles = !cr.error && Array.isArray(cr.profiles) ? cr.profiles : null;
+    const counts = jr.counts || null;
     const errs = [];
-    if (jr && jr.error) errs.push(tr('dashboard.error.jobs', '作业台账：{error}', { error: jr.error }));
-    if (pr && pr.error) errs.push(tr('dashboard.error.projects', '项目列表：{error}', { error: pr.error }));
-    if (cr && cr.error) errs.push(tr('dashboard.error.clusters', '集群配置：{error}', { error: cr.error }));
-    const pipelineError = sr && sr.error
-      ? sr.error : (!sr ? 'Pipeline status response is unavailable.' : null);
-    if (pipelineError) errs.push(tr('dashboard.error.pipeline', '项目管线：{error}', { error: pipelineError }));
-    if (runtime && runtime.error) errs.push(tr('dashboard.error.automation', '自动托管：{error}', { error: runtime.error }));
+    const sources = [
+      [jr, 'dashboard.error.jobs', '作业台账：{error}'],
+      [pr, 'dashboard.error.projects', '项目列表：{error}'],
+      [cr, 'dashboard.error.clusters', '集群配置：{error}'],
+      [sr, 'dashboard.error.pipeline', '项目管线：{error}'],
+      [campr, 'dashboard.error.campaigns', '批次：{error}'],
+      [runtime, 'dashboard.error.automation', '自动托管：{error}'],
+    ];
+    for (const [source, key, label] of sources) {
+      if (source.error) errs.push(tr(key, label, { error: source.error }));
+    }
     renderError(errs);
-    renderNums(jobs);
-    renderRecent(jobs);
-    renderTodo(jobs, stale, profiles);
-    const pipelineState = sr && sr.status
-      ? sr.status : (pipelineError ? 'unavailable' : 'ready');
-    renderPipeline((sr && sr.projects) || [], pipelineError, pipelineState, sr || {});
-    renderAutomation(runtime && runtime.state, runtime && runtime.error);
+    renderNums(counts);
+    renderRecent(counts ? jr.recent : null, VCS.workspace?.projectLabels?.(sr.projects || []));
+    renderTodo(counts, jr.stale, profiles, !!jr.error);
+    renderPipeline(sr.projects || [], sr.error, sr.status || (sr.error ? 'unavailable' : 'ready'), sr);
+    if (showRuntime) renderAutomation(runtime.state, runtime.error);
     renderCampaigns(campr);
+    if (window.Usage && typeof window.Usage.renderOverview === 'function') {
+      window.Usage.renderOverview(snapshot.overview);
+    }
     renderResumeCenter();
     if (VCS.pipeline && typeof VCS.pipeline.renderFeed === 'function') VCS.pipeline.renderFeed();
-    if (typeof VCS.refreshNavFoot === 'function') VCS.refreshNavFoot();
+    if (typeof VCS.refreshNavFoot === 'function') VCS.refreshNavFoot(cr);
     const el = $('db-stats');
     if (el) {
       el.textContent = tr('dashboard.stats.summary',
         '{jobs} 作业 · {projects} 吸附能项目 · {clusters} 集群', {
-          jobs: jobs.length, projects: projects.length, clusters: profiles.length,
+          jobs: jr.total ?? '—', projects: pr.total ?? '—', clusters: profiles ? profiles.length : '—',
         });
     }
+  }
+
+  let runtimeVersion = 0;
+  let refreshVersion = 0;
+  let refreshing = null;
+  let lastSnapshot = null;
+  let lastRuntime = null;
+
+  function refresh() {
+    refreshVersion += 1;
+    if (refreshing) return refreshing;
+    renderPipeline(null, null, 'loading');
+    // 启动、路由及语言切换可能同时触发。合并同一轮事件，读盘期间只追加一轮最新请求。
+    refreshing = Promise.resolve().then(async () => {
+      try {
+        for (;;) {
+          const version = refreshVersion;
+          const runtimeAtStart = runtimeVersion;
+          const data = await Promise.all([
+            'dashboard_snapshot', 'list_profiles', 'pipeline_runtime_status',
+          ].map(readSource));
+          if (version !== refreshVersion) continue;
+          if (runtimeAtStart === runtimeVersion) lastRuntime = data[2];
+          lastSnapshot = data;
+          renderSnapshot(data, runtimeAtStart === runtimeVersion);
+          break;
+        }
+      } finally {
+        refreshing = null;
+      }
+    });
+    return refreshing;
   }
 
   // ── 初始化:快捷入口 + data-goto 委托 ─────────────────────────────────────
@@ -701,6 +764,8 @@
     const page = $('page-dashboard');
     if (!page) return;
     document.addEventListener('vcs:pipeline-runtime', event => {
+      runtimeVersion += 1;
+      lastRuntime = {state: event && event.detail};
       renderAutomation(event && event.detail, null);
     });
     // 快捷入口三个大按钮
@@ -712,6 +777,31 @@
       const a = b && ACTIONS[b.dataset.action];
       if (a) a[2]();
     });
+    wire('db-import-results', openResultsImport);
+    wire('db-change-mode', () => navTo('settings', { source: 'dashboard-change-mode' }));
+    wire('db-explore', () => {
+      const panel = $('db-explorer');
+      if (!panel) return;
+      panel.open = true;
+      panel.scrollIntoView({ block: 'start' });
+      const target = panel.querySelector('input:not([disabled])') || panel.querySelector('summary');
+      if (target) target.focus({ preventScroll: true });
+    });
+    wire('db-top', () => $('db-explore').focus());
+    wire('db-refresh', async () => {
+      const button = $('db-refresh');
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+      try {
+        await refresh();
+        const partial = $('db-error') && !$('db-error').hidden;
+        VCS.toast(partial ? tr('dashboard.data.incomplete', '部分数据暂不可用')
+          : tr('dashboard.refreshed', '概览已更新'), partial ? 'warn' : 'ok');
+      } finally {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
+    });
     wire('db-go-generate', () => navTo('generate', { source: 'dashboard-quick-generate' }));
     wire('db-go-project', () => navTo('project', { source: 'dashboard-quick-project' }));
     wire('db-go-queue', async () => {
@@ -722,6 +812,14 @@
     });
     // 大数字 / 最近活动行 / 待办按钮:统一 data-goto 跳页
     page.addEventListener('click', e => {
+      const pipeline = e.target.closest('[data-pipeline-route]');
+      if (pipeline && VCS.workspace) {
+        const { pipelineRoute, projectId } = pipeline.dataset;
+        if (projectId) VCS.workspace.navigateRoute(pipelineRoute, {
+          projectId, source: 'dashboard-project', resetJobFilters: true,
+        });
+        return;
+      }
       const resume = e.target.closest('[data-resume-route]');
       if (resume && VCS.workspace) {
         const parsed = VCS.workspace.parseRoute(resume.dataset.resumeRoute);
@@ -738,28 +836,50 @@
         return;
       }
       const el = e.target.closest('[data-goto]');
-      if (el) navTo(el.dataset.goto);
+      if (el && el.dataset.recentId && VCS.workspace && window.Jobs) {
+        const id = el.dataset.recentId;
+        VCS.workspace.navigateRoute('run-jobs', { resetJobFilters: true, source: 'dashboard-recent' })
+          .then(async result => {
+            if (!result || !result.ok) return;
+            if (!await window.Jobs.focusRecent(id)) {
+              VCS.toast(tr('dashboard.activity.missing', '作业信息已变化，请在台账中重新查找。'), 'warn');
+            }
+          });
+      } else if (el && el.dataset.status && VCS.workspace) {
+        VCS.workspace.navigateRoute('run-jobs', {
+          query: { status: el.dataset.status }, source: 'dashboard-counter', resetJobFilters: true,
+        });
+      } else if (el && el.hasAttribute('data-all-jobs') && VCS.workspace) {
+        VCS.workspace.navigateRoute('run-jobs', { resetJobFilters: true, source: 'dashboard-all' });
+      } else if (el) navTo(el.dataset.goto);
     });
     document.addEventListener('vcs:unsaved', renderResumeCenter);
     page.addEventListener('keydown', e => {
       const el = e.target.closest('[data-goto][role="link"]');
       if (!el || e.key !== 'Enter') return;
       e.preventDefault();
-      navTo(el.dataset.goto);
+      if (el.dataset.status || el.dataset.recentId) el.click();
+      else navTo(el.dataset.goto);
     });
-    refresh();
+    if (!VCS.workspace) refresh();
   }
 
   // 切回仪表盘时刷新读数
   document.addEventListener('vcs:page', e => {
     if (e.detail && e.detail.page === 'dashboard') refresh();
+    else if (e.detail && !lastSnapshot && !refreshing && typeof VCS.refreshNavFoot === 'function') {
+      VCS.refreshNavFoot();
+    }
   });
   document.addEventListener('vcs:scenario', e => renderStartActions(e.detail && e.detail.scenario));
   document.addEventListener('vcs:engine', () => renderStartActions(VCS.scenario));
   document.addEventListener('vcs:calculation', () => renderStartActions(VCS.scenario));
   document.addEventListener('vcs:language', () => {
     renderStartActions(VCS.scenario);
-    refresh();
+    // 语言变化只重画现有快照，不能让上次读取的状态覆盖刚到的运行通知。
+    if (lastSnapshot && !refreshing) {
+      renderSnapshot([lastSnapshot[0], lastSnapshot[1], lastRuntime || lastSnapshot[2]], true);
+    }
   });
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

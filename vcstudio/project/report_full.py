@@ -13,13 +13,13 @@
 from __future__ import annotations
 
 import html
-import hashlib
 import os
 import shutil
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
+from vcstudio.shared.digests import sha256_file as _sha256_path
 from vcstudio.generate.incar_builder import parse_incar
 from vcstudio.project import (
     adsorption,
@@ -100,14 +100,6 @@ def _species_reference_evidence(delta: dict) -> list[dict]:
     """
     rows = delta.get('species_reference_evidence') or []
     return [dict(item) for item in rows if isinstance(item, dict)]
-
-
-def _sha256_path(path) -> str:
-    digest = hashlib.sha256()
-    with open(path, 'rb') as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _stage_report_asset(source, report_dir) -> Path:
@@ -222,6 +214,12 @@ def _effective_report_status(report_status, delta):
     return 'diagnostic'
 
 
+def _display_location(value) -> str:
+    """Keep the job label in shared reports, never its machine-specific parent folders."""
+    label = PureWindowsPath(str(value or '')).name
+    return label if label not in {'', '.', '..'} else '—'
+
+
 def _document_model(*, proj, name, delta, rows, summary, fed, inc0,
                     kpts_repro, potcar_prov, ai_out, figures, report_status):
     """把 HTML 编排中的同一批真实数据压成 DOCX/PDF 共用结构模型。"""
@@ -258,23 +256,24 @@ def _document_model(*, proj, name, delta, rows, summary, fed, inc0,
             _fmt_number(item.get('e_config'), 6),
             _fmt_number(item.get('delta_e'), 6),
             _fmt_number(item.get('dd_e'), 6),
-            item.get('reference_job') or '—',
+            _display_location(item.get('reference_job')),
             item.get('note') or item.get('reference_note') or '—',
         ])
     result_blocks = [{
         'type': 'table',
         'caption': 'Adsorption-energy results',
-        'columns': ['Configuration', 'Species', 'State', 'E(config) / eV',
-                    'ΔE / eV', 'ΔΔE / eV', 'Reference', 'Note'],
+        'columns': ['Configuration', 'Species', 'State', 'E(config)',
+                    'ΔE', 'ΔΔE', 'Reference', 'Note'],
         'rows': result_rows,
-        'column_widths': [2.2, 1, 0.8, 1, 0.9, 0.9, 1.6, 2.3],
-        'note': ('ΔE = E(slab+ads) − E(slab) − E(ref). '
+        'column_widths': [81, 40, 84, 61, 51, 48, 56, 55],
+        'note': ('Energies in eV. ΔE = E(slab+ads) − E(slab) − E(ref). '
                  'Negative values indicate favorable adsorption.'),
     }]
     if figures:
         for path, caption in figures:
             result_blocks.append({
                 'type': 'figure', 'path': str(path), 'caption': caption,
+                'compact': caption == 'Adsorption-energy comparison' and len(values) <= 3,
                 'alt_text': caption,
             })
     sections.append({'title': '结果与图表 / Results', 'blocks': result_blocks})
@@ -337,7 +336,7 @@ def _document_model(*, proj, name, delta, rows, summary, fed, inc0,
             'columns': ['Job', 'Type', 'State', 'Cluster', 'Job ID', 'E0 / eV',
                         'Diagnosis'],
             'rows': job_rows,
-            'column_widths': [2, 1, 0.9, 1, 1, 1, 1.4],
+            'column_widths': [87, 76, 88, 46, 44, 66, 61],
         }],
     })
 
@@ -357,7 +356,8 @@ def _document_model(*, proj, name, delta, rows, summary, fed, inc0,
     method_status = (delta.get('method_consistency') or {}).get('status') or 'unverified'
     return {
         'title': f'{name} 催化计算报告',
-        'subtitle': 'Adsorption energies, free-energy pathway and auditable provenance',
+        'subtitle': ('Adsorption energies, free-energy pathway and calculation records'
+                     if fed else 'Adsorption energies and calculation records'),
         'report_label': 'SCIENTIFIC COMPUTATION REPORT',
         'running_title': f'{name} | VASP Catalyst Studio',
         'footer_label': 'Hash-bound calculation evidence | VASP Catalyst Studio',
@@ -422,8 +422,8 @@ def generate_project_report(proj: dict, out_path, *, config: dict | None = None,
                 f'<tr><td><b>{_esc(item["species"])}</b></td>'
                 f'<td>{_esc(item["state"])}</td><td class="num">{_esc(item["energy"])}</td>'
                 f'<td><code>{_esc(item["source"] or "未记录")}</code></td>'
-                f'<td><code>{_esc(item["job"])}</code></td>'
-                f'<td>{_esc(item["imported_from"] or "—")}</td>'
+                f'<td><code>{_esc(_display_location(item["job"]))}</code></td>'
+                f'<td>{_esc(_display_location(item["imported_from"]))}</td>'
                 f'<td><code>{_esc(hash_text)}</code></td><td>{_esc(conf_text)}</td>'
                 f'<td>{_esc(validation_text)}</td></tr>')
         sections.append(

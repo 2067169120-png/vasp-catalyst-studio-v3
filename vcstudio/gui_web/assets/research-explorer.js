@@ -20,6 +20,10 @@
     generation: 0,
     currentProjectId: '',
     operation: '',
+    edits: new Map(),
+    pageCursors: [null],
+    savingView: false,
+    expiresAt: 0,
   };
 
   function t(key, zh, en, params = {}) {
@@ -44,9 +48,9 @@
 
   function statusLabel(status) {
     return {
-      ready: t('research.status.ready', '索引新鲜', 'Index fresh'),
+      ready: t('research.status.ready', '索引已就绪', 'Index ready'),
       partial: t('research.status.partial', '索引不完整', 'Index partial'),
-      stale: t('research.status.stale', '索引已陈旧', 'Index stale'),
+      stale: t('research.status.stale', '索引需更新', 'Index out of date'),
       unavailable: t('research.status.unavailable', '索引不可用', 'Index unavailable'),
     }[status] || t('research.status.loading', '正在读取', 'Loading');
   }
@@ -92,7 +96,7 @@
         <label class="rex-field"><span>${esc(t('research.formula', '化学式', 'Formula'))}</span>
           <input class="ipt" data-rex-field="formula" value="${esc(filters.formula || '')}"
             placeholder="Pt4S" autocomplete="off"></label>
-        <label class="rex-field"><span>${esc(t('research.facet', '晶面 facet', 'Facet'))}</span>
+        <label class="rex-field"><span>${esc(t('research.facet', '晶面', 'Facet'))}</span>
           <input class="ipt" data-rex-field="facet" value="${esc(filters.facet || '')}"
             placeholder="111" autocomplete="off"></label>
         <label class="rex-field"><span>${esc(t('research.adsorbate', '吸附物', 'Adsorbate'))}</span>
@@ -152,13 +156,13 @@
         <label class="rex-method-toggle">
           <input type="checkbox" data-rex-field="method_compatible"${
             filters.method_compatible !== false ? ' checked' : ''}>
-          <span>${esc(t('research.method_default', '默认只保留方法兼容 cohort',
-            'Keep one method-compatible cohort by default'))}</span>
+          <span>${esc(t('research.method_default', '仅保留计算方法兼容的记录',
+            'Only include compatible methods'))}</span>
         </label>
         <div class="rex-control-actions">
           <button class="btn primary" type="button" data-rex-action="apply">${esc(t(
             'research.apply', '应用筛选', 'Apply filters'))}</button>
-          <button class="btn" type="button" data-rex-action="current-project">${esc(t(
+          <button class="btn" type="button" data-rex-action="current-project"${State.currentProjectId ? '' : ' disabled'}>${esc(t(
             'research.current_project', '仅当前项目', 'Current project only'))}</button>
           <button class="btn quiet" type="button" data-rex-action="clear">${esc(t(
             'research.clear', '清除', 'Clear'))}</button>
@@ -171,11 +175,11 @@
     if (!compatibility) return '';
     const selected = compatibility.selected_method_fingerprint || t(
       'research.method_missing', '未验证方法指纹', 'Unverified method fingerprint');
-    return `<span><b>${esc(t('research.method_cohort', '方法 cohort', 'Method cohort'))}：</b>` +
+    return `<span><b>${esc(t('research.method_cohort', '方法分组', 'Method group'))}：</b>` +
       `${esc(selected)}</span><span><b>${esc(t('research.samples', '样本', 'Samples'))}：</b>` +
       `${esc(compatibility.compatible_rows)} / ${esc(compatibility.input_rows)}</span>` +
-      `<span>${esc(t('research.method_excluded', '方法不兼容排除 {count} 条',
-        '{count} method-incompatible rows excluded', { count: compatibility.excluded_rows }))}</span>`;
+      `<span>${esc(t('research.method_excluded', '已排除 {count} 条方法不兼容的记录',
+        '{count} rows excluded due to method differences', { count: compatibility.excluded_rows }))}</span>`;
   }
 
   function energyMarkup(result) {
@@ -193,13 +197,13 @@
   function aggregationMessage(status) {
     if (status === 'unavailable_incompatible_energy_contract') return t(
       'research.energy_aggregate_unavailable',
-      '能量 quantity / reference contract 不一致或无法证明，科学聚合不可用。',
-      'Scientific aggregation is unavailable because energy quantity/reference contracts differ or are unproven.');
+      '能量类型或参考态不一致，或缺少核验信息，暂时无法汇总。',
+      'Cannot combine energies until their quantities and reference states match.');
     if (status === 'unavailable_method_compatibility' ||
         status === 'blocked_mixed_or_unverified_methods') return t(
       'research.method_aggregate_unavailable',
-      '方法或 engine cohort 未验证一致，科学聚合不可用。',
-      'Scientific aggregation is unavailable because the method/engine cohort is not verified.');
+      '计算方法或引擎尚未确认一致，暂时无法汇总。',
+      'Verify that methods and engines match before combining results.');
     return t('research.aggregate_missing', '没有可聚合的数值。', 'No numeric values to aggregate.');
   }
 
@@ -251,11 +255,13 @@
   function scatterMarkup(result) {
     const scatter = result && result.scatter;
     if (!scatter || scatter.status !== 'ready') {
-      return `<div class="rex-empty">${esc(scatter && scatter.reason ||
-        aggregationMessage(scatter && scatter.status))}</div>`;
+      const reason = scatter && scatter.status === 'missing'
+        ? t('research.scatter_missing', '缺少成对数值，暂时无法绘制散点图。', 'No pairs of values to plot.')
+        : aggregationMessage(scatter && scatter.status);
+      return `<div class="rex-empty">${esc(reason)}</div>`;
     }
-    return `<div class="rex-scatter" role="img" aria-label="${esc(t(
-      'research.scatter', '服务端定稿散点图', 'Server-finalized scatter plot'))}">
+    return `<div class="rex-scatter" role="group" aria-label="${esc(t(
+      'research.scatter', '散点图，选择数据点查看来源', 'Scatter plot. Select a point to inspect its source.'))}">
       ${scatter.points.map(point => `<button type="button" class="rex-point"
         style="left:${esc(safePercent(point.x_percent))}%;top:${esc(safePercent(point.top_percent))}%"
         title="${esc(point.label)}: ${esc(point.x_display)}, ${esc(point.y_display)}"
@@ -287,11 +293,11 @@
 
   function provenanceMarkup(graph) {
     if (!graph) return `<p class="rex-prov-note">${esc(t(
-      'research.prov_prompt', '点选表格行或散点查看 live provenance。',
-      'Select a table row or point to inspect live provenance.'))}</p>`;
+      'research.prov_prompt', '选择表格中的“溯源”或散点图上的数据点，查看数据来源。',
+      'Choose Provenance in a row or select a point to inspect its source.'))}</p>`;
     if (graph.ok !== true) return `<p class="rex-alert">${esc(graph.error || statusLabel(graph.status))}</p>`;
     return `<p class="rex-prov-note">${esc(t('research.prov_layers',
-      'data provenance 与 logical provenance 分层显示；frozen report graph 保持独立。',
+      '数据来源和推理过程分层展示。已冻结的报告证据图单独保留。',
       'Data and logical provenance are layered; the frozen report graph remains separate.'))}</p>
       <div class="rex-provenance-grid">${(graph.nodes || []).map(node => `
         <div class="rex-prov-node" data-layer="${esc(node.layer)}">
@@ -315,35 +321,57 @@
       `<option value="${esc(view.id)}">${esc(view.name)}</option>`).join('');
   }
 
+  function filterScopeMarkup() {
+    const ids = State.request.filters.project_ids || [];
+    if (!ids.length) return '';
+    const projects = VCS.workspace && VCS.workspace.projects || [];
+    const labels = VCS.workspace?.projectLabels?.(projects);
+    const names = ids.map(id => {
+      const row = projects.find(item => (item.id || item.project_id) === id);
+      return labels?.get(id) || row && row.name || id;
+    });
+    return `<div class="rex-scope"><span>${esc(t('research.scope_selected',
+      '已限定 {count} 个项目', 'Filtered to {count} projects', {count: ids.length}))}
+      · ${esc(names.join(' · '))}</span>
+      <button class="btn quiet" type="button" data-rex-action="all-projects">${esc(t(
+        'research.scope_release', '取消项目限制', 'Remove project filter'))}</button></div>`;
+  }
+
   function shellMarkup(scope, result) {
     const freshness = result && result.freshness || { status: 'unavailable' };
-    const table = result && result.table || { sample_count: 0, visible_count: 0 };
-    const error = result && result.ok === false ? result.error : '';
+    const table = result && result.ok && result.table || { sample_count: '—', visible_count: '—' };
+    const message = result && result.ok === false ? result.error : '';
+    const error = message && String(message).startsWith('Derived research index is not complete')
+      ? t('research.index.incomplete', '索引尚未就绪。重建完成前暂不显示分析结果。',
+        'The index is incomplete. Analysis results will appear after a successful rebuild.')
+      : message;
     return `<div class="rex-shell" data-rex-scope="${esc(scope)}">
       <div class="rex-head"><div><span class="rex-kicker">Research Explorer</span>
         <h2 id="rex-${esc(scope)}-title">${esc(t(
           'research.title', '跨项目研究浏览器', 'Cross-project Research Explorer'))}</h2>
         <p>${esc(t('research.subtitle',
-          '可重建索引只读派生自 registry / project.yaml / job.yaml / manifest / validation；它不是事实源。',
+          '按元素、晶面和证据状态查找结果。索引只读，重建不会改动项目或作业文件。',
           'A rebuildable read-only index is derived from registry, project.yaml, job.yaml, manifests and validation; it is not a fact source.'))}</p></div>
         <div class="rex-head-actions"><span class="rex-freshness" data-status="${esc(
           freshness.status)}">${esc(statusLabel(freshness.status))}</span>
           <button class="btn" type="button" data-rex-action="rebuild"${State.busy ? ' disabled' : ''}>${esc(t(
             'research.rebuild', '重建索引', 'Rebuild index'))}</button></div></div>
       ${error ? `<p class="rex-alert" role="alert">${esc(error)}</p>` : ''}
+      ${filterScopeMarkup()}
       ${controlMarkup(State.request)}
       <div class="rex-meta" aria-live="polite">${methodMarkup(result)}${energyMarkup(result)}
-        <span><b>${esc(t('research.index_freshness', '索引 freshness', 'Index freshness'))}：</b>` +
+        <span><b>${esc(t('research.index_freshness', '距索引更新', 'Index age'))}：</b>` +
           `${esc(freshness.age_seconds == null ? '—' : freshness.age_seconds)} s</span>
         <span><b>${esc(t('research.registry_state', '注册表状态', 'Registry state'))}：</b>` +
-          `${esc(freshness.registry_state || 'unknown')}</span>
-        <span><b>${esc(t('research.denominator', '分母', 'Denominator'))}：</b>` +
+          `${esc(freshness.registry_state === 'ready'
+            ? t('research.registry_ready', '就绪', 'Ready') : freshness.registry_state || '—')}</span>
+        <span><b>${esc(t('research.denominator', '显示记录', 'Rows shown'))}：</b>` +
           `${esc(table.visible_count)} / ${esc(table.sample_count)} · ` +
-          `${esc(freshness.indexed_projects || 0)} ${esc(t('research.projects', '项目', 'projects'))}</span>
+          `${esc(freshness.indexed_projects ?? '—')} ${esc(t('research.projects', '项目', 'projects'))}</span>
         <span role="status">${esc(State.operation)}</span></div>
       <div class="rex-main"><div class="rex-panel"><div class="rex-panel-head"><h3>${esc(t(
         'research.table', '研究表格', 'Research table'))}</h3><span>${esc(t(
-          'research.server_finalized', 'server-finalized DTO', 'server-finalized DTO'))}</span></div>
+          'research.server_finalized', '只读结果', 'server-finalized DTO'))}</span></div>
         <div class="rex-table-wrap" tabindex="0" role="region" aria-label="${esc(t(
           'research.table_region', '跨项目研究结果', 'Cross-project research results'))}">
           <table class="rex-table"><thead><tr>
@@ -358,8 +386,11 @@
             <th>${esc(t('research.energy', '能量', 'Energy'))}</th>
             <th>${esc(t('research.barrier', '能垒', 'Barrier'))}</th>
           </tr></thead><tbody>${tableRowsMarkup(result)}</tbody></table></div>
-        <div class="rex-pager"><span>${esc(t('research.stable_paging',
-          '稳定排序 · 单页上限 200', 'Stable ordering · maximum 200 per page'))}</span>
+        <div class="rex-pager"><span>${esc(t('research.page',
+          '第 {page} 页', 'Page {page}', {page: State.pageCursors.length}))}</span>
+          <button class="btn" type="button" data-rex-action="previous"${
+            State.pageCursors.length > 1 ? '' : ' disabled'}>${esc(t(
+              'research.previous', '上一页', 'Previous page'))}</button>
           <button class="btn" type="button" data-rex-action="next"${
             table.next_cursor ? '' : ' disabled'}>${esc(t('research.next', '下一页', 'Next page'))}</button></div></div>
         <aside class="rex-side">
@@ -370,14 +401,14 @@
             <div class="rex-provenance" aria-live="polite">${provenanceMarkup(State.provenance)}</div></section>
         </aside></div>
       <div class="rex-view-bar"><label class="rex-field"><span>${esc(t(
-        'research.saved_views', '已保存 research view', 'Saved research view'))}</span>
+        'research.saved_views', '已保存的视图', 'Saved views'))}</span>
         <select class="ipt" data-rex-field="saved_view">${savedViewsMarkup()}</select></label>
         <label class="rex-field"><span>${esc(t('research.view_name', '视图名称', 'View name'))}</span>
           <input class="ipt" data-rex-field="view_name" maxlength="96" autocomplete="off"></label>
         <div class="rex-view-actions"><button class="btn" type="button" data-rex-action="load-view">${esc(t(
           'research.load_view', '载入', 'Load'))}</button>
           <button class="btn primary" type="button" data-rex-action="save-view">${esc(t(
-            'research.save_view', '保存当前 filters / sort / axes', 'Save filters / sort / axes'))}</button>
+            'research.save_view', '保存筛选、排序和坐标轴', 'Save filters, sorting and axes'))}</button>
           <button class="btn quiet" type="button" data-rex-action="delete-view">${esc(t(
             'research.delete_view', '删除', 'Delete'))}</button></div></div>
     </div>`;
@@ -392,8 +423,19 @@
     return host.querySelector(`[data-rex-field="${name}"]`);
   }
 
+  function invalidFilter(field, message) {
+    if (field.setCustomValidity && field.reportValidity) {
+      field.setCustomValidity(message);
+      field.reportValidity();
+      field.setCustomValidity('');
+    } else VCS.toast(message, 'warn');
+    return null;
+  }
+
   function requestFromHost(host) {
     const filters = { method_compatible: !!hostField(host, 'method_compatible').checked };
+    const projects = State.request.filters.project_ids;
+    if (projects && projects.length) filters.project_ids = projects.slice();
     for (const key of ['elements', 'task_types', 'evidence_levels']) {
       const values = splitValues(hostField(host, key).value);
       if (values.length) filters[key] = values;
@@ -405,8 +447,21 @@
       if (value) filters[key] = value;
     }
     for (const key of ['energy_min_eV', 'energy_max_eV', 'barrier_min_eV', 'barrier_max_eV']) {
-      const raw = hostField(host, key).value.trim();
-      if (raw !== '' && Number.isFinite(Number(raw))) filters[key] = Number(raw);
+      const field = hostField(host, key);
+      const raw = field.value.trim();
+      if (!raw) continue;
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(raw) ||
+          !Number.isFinite(Number(raw))) {
+        return invalidFilter(field, t('research.invalid_number', '请输入有效的数值。', 'Enter a valid number.'));
+      }
+      filters[key] = Number(raw);
+    }
+    for (const quantity of ['energy', 'barrier']) {
+      const max = quantity + '_max_eV';
+      if (filters[quantity + '_min_eV'] > filters[max]) {
+        return invalidFilter(hostField(host, max), t('research.invalid_range',
+          '上限不能低于下限。', 'The maximum must be at least the minimum.'));
+      }
     }
     return {
       schema: 'vcstudio.research-query/v1', filters,
@@ -419,93 +474,157 @@
     };
   }
 
-  function renderAll() {
-    for (const host of hosts()) {
-      const scope = host.dataset.researchExplorerHost || 'home';
-      host.innerHTML = shellMarkup(scope, State.result);
-      bindHost(host);
+  function renderHost(host) {
+    const panel = host.closest('details');
+    if (panel && !panel.open) return;
+    const scope = host.dataset.researchExplorerHost || 'home';
+    const focused = document.activeElement && host.contains && host.contains(document.activeElement)
+      ? document.activeElement.dataset : null;
+    host.innerHTML = shellMarkup(scope, State.result);
+    host.setAttribute('aria-busy', String(State.busy));
+    for (const [name, value] of State.edits) {
+      const field = hostField(host, name);
+      if (field) field[field.type === 'checkbox' ? 'checked' : 'value'] = value;
+    }
+    if (State.busy || State.savingView) {
+      host.querySelectorAll('[data-rex-action]').forEach(button => { button.disabled = true; });
+    }
+    if (focused && focused.rexField) {
+      const field = hostField(host, focused.rexField);
+      if (field) field.focus({preventScroll: true});
     }
   }
 
-  async function callQuery(method = 'research_explorer_query', request = State.request) {
+  function renderAll() {
+    for (const host of hosts()) renderHost(host);
+  }
+
+  async function readResult(method, ...args) {
+    try {
+      const result = await VCS.call(method, ...args);
+      if (result && typeof result.ok === 'boolean') return result;
+    } catch (_) { /* A transport error has no usable scientific result. */ }
+    return {ok: false, status: 'unavailable', error: t('research.request_failed',
+      '检索暂不可用，请重试。', 'Search is currently unavailable. Try again.')};
+  }
+
+  async function callQuery(method = 'research_explorer_query', request = State.request,
+                           cursors = [null]) {
     const generation = ++State.generation;
     State.busy = true;
-    State.operation = t('research.loading', '正在读取服务端定稿 DTO…',
-      'Loading server-finalized DTOs…');
+    State.operation = t('research.loading', '正在读取研究结果…', 'Loading research results…');
+    State.provenance = null;
+    State.result = null;
     renderAll();
-    const result = await VCS.call(method, request);
+    const result = method === 'research_explorer_bootstrap'
+      ? await readResult(method) : await readResult(method, request);
     if (generation !== State.generation) return false;
     State.busy = false;
     State.operation = '';
     State.result = result;
-    if (result && result.saved_views) State.savedViews = result.saved_views;
+    const freshness = result.freshness || {};
+    const remaining = freshness.max_age_seconds - freshness.age_seconds;
+    State.expiresAt = result.ok && Number.isFinite(remaining)
+      ? Date.now() + Math.max(0, remaining) * 1000 : 0;
+    State.pageCursors = result.ok ? cursors : [null];
+    if (result.saved_views) State.savedViews = result.saved_views;
     renderAll();
-    return !!(result && result.ok);
+    return result.ok;
   }
 
-  async function bootstrap() {
-    const generation = ++State.generation;
-    State.busy = true;
-    renderAll();
-    const result = await VCS.call('research_explorer_bootstrap');
-    if (generation !== State.generation) return false;
-    State.busy = false;
-    State.result = result;
-    State.savedViews = result && result.saved_views || State.savedViews;
-    renderAll();
-    return !!(result && result.ok);
+  function bootstrap() {
+    return callQuery('research_explorer_bootstrap');
+  }
+
+  function openHost(host) {
+    if (!State.result && !State.busy) return bootstrap();
+    if (!State.busy && !State.savingView && State.expiresAt && Date.now() >= State.expiresAt) {
+      return callQuery();
+    }
+    renderHost(host);
   }
 
   async function showProvenance(button) {
     const generation = ++State.generation;
-    State.operation = t('research.prov_loading', '正在读取 live provenance…',
-      'Loading live provenance…');
+    State.busy = true;
+    State.provenance = null;
+    State.operation = t('research.prov_loading', '正在读取数据来源…', 'Loading provenance…');
     renderAll();
-    const graph = await VCS.call(
+    const graph = await readResult(
       'research_explorer_provenance', button.dataset.projectId,
       button.dataset.jobId || null, button.dataset.sourceId || null);
     if (generation !== State.generation) return;
+    State.busy = false;
     State.provenance = graph;
     State.operation = '';
     renderAll();
   }
 
-  async function saveView(host) {
-    const authority = State.savedViews || {};
-    const name = hostField(host, 'view_name').value.trim();
-    if (!name) {
-      State.operation = t('research.view_name_required', '请填写视图名称。',
-        'Enter a view name.');
-      renderAll();
-      return;
+  function changePage(direction) {
+    const table = State.result && State.result.table;
+    if (!table || State.busy) return;
+    const cursors = State.pageCursors.slice();
+    if (direction === 'previous') {
+      if (cursors.length < 2) return;
+      cursors.pop();
+    } else {
+      if (!table.next_cursor) return;
+      cursors.push(table.next_cursor);
     }
-    const selected = hostField(host, 'saved_view').value;
-    const viewId = selected || `view-${Date.now().toString(36)}`;
-    const result = await VCS.call('research_view_save', {
-      id: viewId, name,
-      filters: State.request.filters,
-      sort: State.request.sort,
-      axes: State.request.axes,
-    }, authority.authority_id, authority.revision);
-    if (result && (result.ok || result.conflict)) State.savedViews = result;
-    State.operation = result && result.ok
-      ? t('research.view_saved', '视图已保存。', 'View saved.')
-      : esc(result && result.error || t('research.view_save_failed', '视图保存失败。',
-        'View save failed.'));
-    renderAll();
+    const cursor = cursors[cursors.length - 1];
+    const request = cursor ? { ...State.request, cursor } : State.request;
+    return callQuery('research_explorer_query', request, cursors);
   }
 
-  async function deleteView(host) {
-    const viewId = hostField(host, 'saved_view').value;
+  async function changeView(host, deleting) {
     const authority = State.savedViews || {};
-    if (!viewId) return;
-    const result = await VCS.call(
-      'research_view_delete', viewId, authority.authority_id, authority.revision);
-    if (result && (result.ok || result.conflict)) State.savedViews = result;
-    State.operation = result && result.ok
-      ? t('research.view_deleted', '视图已删除。', 'View deleted.')
-      : String(result && result.error || '');
-    renderAll();
+    const selected = hostField(host, 'saved_view').value;
+    const name = hostField(host, 'view_name').value.trim();
+    if (deleting && !selected) return;
+    if (!deleting && !name) return invalidFilter(hostField(host, 'view_name'),
+      t('research.view_name_required', '请填写视图名称。', 'Enter a view name.'));
+    const query = deleting ? null : requestFromHost(host);
+    if (!deleting && !query) return;
+    const existing = (authority.views || []).find(item => item.id === selected);
+    if (selected && !existing) return;
+    State.savingView = true;
+    try {
+      if (existing) {
+        const message = deleting
+          ? t('research.confirm_delete', '删除已保存的视图“{name}”？', 'Delete saved view “{name}”?',
+            {name: existing.name})
+          : t('research.confirm_replace', '用当前筛选覆盖视图“{name}”？', 'Replace the filters in “{name}”?',
+            {name: existing.name});
+        if (!await VCS.confirm(message) || State.savedViews !== authority) return;
+      }
+      const result = deleting
+        ? await readResult('research_view_delete', selected, authority.authority_id, authority.revision)
+        : await readResult('research_view_save', {
+          id: selected || 'view-' + Date.now().toString(36), name,
+          filters: query.filters, sort: query.sort, axes: query.axes,
+        }, authority.authority_id, authority.revision);
+      if (result.ok || result.conflict) State.savedViews = result;
+      if (result.ok) {
+        State.edits.delete('view_name');
+        State.edits.delete('saved_view');
+        State.operation = deleting ? t('research.view_deleted', '视图已删除。', 'View deleted.')
+          : t('research.view_saved', '视图已保存。', 'View saved.');
+      } else {
+        State.operation = result.error || (deleting
+          ? t('research.view_delete_failed', '视图删除失败。', 'Could not delete this view.')
+          : t('research.view_save_failed', '视图保存失败。', 'View save failed.'));
+      }
+    } finally {
+      State.savingView = false;
+      renderAll();
+    }
+  }
+
+  function applyQuery(request, method) {
+    if (!request) return;
+    State.request = request;
+    State.edits.clear();
+    return callQuery(method);
   }
 
   function loadView(host) {
@@ -513,71 +632,82 @@
     const views = State.savedViews && State.savedViews.views || [];
     const view = views.find(item => item.id === viewId);
     if (!view) return;
-    State.request = {
+    return applyQuery({
       schema: 'vcstudio.research-query/v1',
-      filters: JSON.parse(JSON.stringify(view.filters)),
-      sort: JSON.parse(JSON.stringify(view.sort)),
-      axes: JSON.parse(JSON.stringify(view.axes)),
-      limit: 50,
-    };
-    State.provenance = null;
-    callQuery();
-  }
-
-  function bindHost(host) {
-    if (host.dataset.researchExplorerBound === '1') return;
-    host.dataset.researchExplorerBound = '1';
-    host.addEventListener('click', event => {
-      const button = event.target.closest('[data-rex-action]');
-      if (!button) return;
-      const action = button.dataset.rexAction;
-      if (action === 'apply') {
-        State.request = requestFromHost(host);
-        State.provenance = null;
-        callQuery();
-      } else if (action === 'clear') {
-        State.request = {
-          schema: 'vcstudio.research-query/v1',
-          filters: { method_compatible: true },
-          sort: { key: 'project', direction: 'asc' },
-          axes: { x: 'energy_eV', y: 'barrier_eV' }, limit: 50,
-        };
-        State.provenance = null;
-        callQuery();
-      } else if (action === 'current-project' && State.currentProjectId) {
-        State.request = requestFromHost(host);
-        State.request.filters.project_ids = [State.currentProjectId];
-        callQuery();
-      } else if (action === 'rebuild') {
-        callQuery('research_explorer_rebuild');
-      } else if (action === 'next' && State.result && State.result.table) {
-        const cursor = State.result.table.next_cursor;
-        if (cursor) callQuery('research_explorer_query', { ...State.request, cursor });
-      } else if (action === 'provenance') {
-        showProvenance(button);
-      } else if (action === 'save-view') {
-        saveView(host);
-      } else if (action === 'load-view') {
-        loadView(host);
-      } else if (action === 'delete-view') {
-        deleteView(host);
-      }
+      filters: { ...view.filters }, sort: { ...view.sort }, axes: { ...view.axes }, limit: 50,
     });
   }
 
-  function init() {
-    renderAll();
-    VCS.ready.then(bootstrap);
+  function bindHost(host) {
+    const remember = event => {
+      const field = event.target;
+      const name = field.dataset.rexField;
+      if (!name) return;
+      State.edits.set(name, field.type === 'checkbox' ? field.checked : field.value);
+      if (name === 'saved_view') {
+        const views = State.savedViews && State.savedViews.views || [];
+        const selected = views.find(item => item.id === field.value);
+        const input = hostField(host, 'view_name');
+        input.value = selected ? selected.name : '';
+        State.edits.set('view_name', input.value);
+      }
+    };
+    host.addEventListener('input', remember);
+    host.addEventListener('change', remember);
+    host.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing || State.busy || State.savingView ||
+          !event.target.matches('.rex-controls input:not([type="checkbox"])')) return;
+      event.preventDefault();
+      applyQuery(requestFromHost(host));
+    });
+    host.addEventListener('click', event => {
+      const button = event.target.closest('[data-rex-action]');
+      if (!button || State.busy || State.savingView) return;
+      const action = button.dataset.rexAction;
+      if (action === 'apply' || action === 'current-project' || action === 'all-projects' ||
+          action === 'rebuild') {
+        const request = requestFromHost(host);
+        if (!request) return;
+        if (action === 'current-project') {
+          if (!State.currentProjectId) return;
+          request.filters.project_ids = [State.currentProjectId];
+        } else if (action === 'all-projects') delete request.filters.project_ids;
+        applyQuery(request, action === 'rebuild' ? 'research_explorer_rebuild' : undefined);
+      } else if (action === 'clear') {
+        applyQuery({
+          schema: 'vcstudio.research-query/v1', filters: { method_compatible: true },
+          sort: { key: 'project', direction: 'asc' },
+          axes: { x: 'energy_eV', y: 'barrier_eV' }, limit: 50,
+        });
+      } else if (action === 'next' || action === 'previous') {
+        changePage(action);
+      } else if (action === 'provenance') {
+        showProvenance(button);
+      } else if (action === 'load-view') {
+        loadView(host);
+      } else if (action === 'save-view' || action === 'delete-view') {
+        changeView(host, action === 'delete-view');
+      }
+    });
+    const panel = host.closest('details');
+    if (panel) panel.addEventListener('toggle', () => { if (panel.open) openHost(host); });
+    if (!panel || panel.open) openHost(host);
   }
 
-  document.addEventListener('vcs:project-context', event => {
-    State.currentProjectId = String(event.detail && event.detail.project_id || '');
-  });
+  function init() {
+    for (const host of hosts()) bindHost(host);
+  }
+
+  function projectChanged(event) {
+    const id = String(event.detail && event.detail.project_id || '');
+    if (State.currentProjectId === id) return;
+    State.currentProjectId = id;
+    renderAll();
+  }
+
+  document.addEventListener('vcs:project-context', projectChanged);
+  document.addEventListener('vcs:workspace-project', projectChanged);
   document.addEventListener('vcs:language', renderAll);
-  document.addEventListener('vcs:page', event => {
-    const page = event.detail && event.detail.page;
-    if ((page === 'dashboard' || page === 'project') && !State.result && !State.busy) bootstrap();
-  });
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
@@ -602,6 +732,9 @@
       renderAll,
       bootstrap,
       callQuery,
+      changePage,
+      changeView,
+      openHost,
     };
   }
 })();

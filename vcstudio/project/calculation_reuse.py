@@ -1428,7 +1428,7 @@ def _decision_replay(manifest: Mapping[str, Any], decision_id: str,
 
 
 def _operation_locks(paths: Iterable[str | os.PathLike[str]], action: str):
-    from vcstudio.cluster.submitter import job_operation
+    from vcstudio.cluster.job_operations import job_operation
 
     stack = ExitStack()
     ordered = sorted({os.path.normcase(os.path.realpath(os.path.abspath(str(path))))

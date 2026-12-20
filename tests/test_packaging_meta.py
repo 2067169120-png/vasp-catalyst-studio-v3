@@ -21,10 +21,10 @@ def test_license_file_is_mit_plain_text():
 
 def test_pyproject_declares_license_and_metadata():
     text = _read('pyproject.toml')
-    assert 'license' in text
-    assert 'MIT' in text
+    assert re.search(r'^license\s*=\s*"MIT"$', text, re.MULTILINE)
+    assert re.search(r'^license-files\s*=\s*\["LICENSE"\]$', text, re.MULTILINE)
     assert 'classifiers' in text
-    assert 'License :: OSI Approved :: MIT License' in text
+    assert 'License :: OSI Approved ::' not in text
 
 
 def test_docs_extra_declares_xlsx_backend_for_draftpack():

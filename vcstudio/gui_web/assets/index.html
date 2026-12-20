@@ -288,6 +288,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
 #page-structure .camp-tpl-desc{font-size:11.5px;color:var(--muted);line-height:1.5;margin-top:6px;padding:8px 10px;border:1px solid var(--rule);border-radius:6px;background:var(--surface)}
 #page-structure .solv-card .gen-inrow{flex-wrap:wrap}
 </style>
+<link rel="stylesheet" href="studio.css">
 </head>
 <body data-active-area="home" data-workspace-area="home" data-workspace-page="dashboard">
 <a class="skip-link" href="#workspace-main">跳到主内容</a>
@@ -317,52 +318,52 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
         data-page="dashboard" data-scene="pages.dashboard"
         aria-label="首页 Home" aria-current="page" title="首页 · Home">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5L12 4l9 7.5V21h-6v-6H9v6H3z"/></svg>
-        <span class="nav-label"><b>首页</b><small>Home</small></span>
+        <span class="nav-label"><b data-i18n="finder.home">首页</b><small>Home</small></span>
       </a>
       <a href="#/projects/current/overview" id="nav-project" data-route="project-overview" data-area="project"
         data-page="project" data-scene="pages.project"
         aria-label="项目 Project" title="项目 · Project">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5h7l2 2h9V20H3z"/><path d="M3 6.5V4h7l2 2"/></svg>
-        <span class="nav-label"><b>项目</b><small>Project</small></span>
+        <span class="nav-label"><b data-i18n="finder.project">项目</b><small>Project</small></span>
       </a>
       <a href="#/prepare/structure" id="nav-prepare" data-route="prepare-structure" data-area="prepare"
         data-page="structure" data-scene="pages.structure"
         aria-label="准备 Prepare" title="准备 · Prepare">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="7" r="2"/><circle cx="19" cy="7" r="2"/><circle cx="12" cy="20" r="2"/><path d="M7 8l3 2M17 8l-3 2M12 15v3"/></svg>
-        <span class="nav-label"><b>准备</b><small>Prepare</small></span>
+        <span class="nav-label"><b data-i18n="finder.prepare">准备</b><small>Prepare</small></span>
       </a>
       <a href="#/jobs" id="nav-run" data-route="run-jobs" data-area="run"
         data-page="jobs" data-scene="pages.jobs"
         aria-label="运行 Run" title="运行 · Run">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/><path d="M4 5v14"/></svg>
-        <span class="nav-label"><b>运行</b><small>Run</small></span>
+        <span class="nav-label"><b data-i18n="finder.run">运行</b><small>Run</small></span>
       </a>
       <a href="#/projects/current/analysis/adsorption" id="nav-analyze" data-route="analyze-energy" data-area="analyze"
         data-page="analysis-workbench" data-scene="pages.analysis-workbench"
         aria-label="分析 Analyze" title="分析 · Analyze">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/><circle cx="18.5" cy="7.5" r="2.5"/></svg>
-        <span class="nav-label"><b>分析</b><small>Analyze</small></span>
+        <span class="nav-label"><b data-i18n="finder.analyze">分析</b><small>Analyze</small></span>
       </a>
       <a href="#/publish/figures?project=current" id="nav-publish" data-route="publish-figures" data-area="publish"
         data-page="figures" data-scene="pages.figures"
         aria-label="发布 Publish" title="发布 · Publish">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5z"/><path d="M15 3v5h4M8 13h8M8 17h6"/></svg>
-        <span class="nav-label"><b>发布</b><small>Publish</small></span>
+        <span class="nav-label"><b data-i18n="finder.publish">发布</b><small>Publish</small></span>
       </a>
       <a href="#/environment/settings" id="nav-environment" data-route="environment-settings" data-area="environment"
         data-page="settings" data-scene="pages.settings"
         aria-label="环境 Environment" title="环境 · Environment">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4"/></svg>
-        <span class="nav-label"><b>环境</b><small>Environment</small></span>
+        <span class="nav-label"><b data-i18n="finder.environment">环境</b><small>Environment</small></span>
       </a>
     </div>
 
     <div class="shell-nav-footer">
-      <div class="deps-panel" id="deps-panel">
-        <div class="deps-head" data-i18n="deps.title">依赖状态</div>
+      <details class="deps-panel" id="deps-panel">
+        <summary class="deps-head"><span data-i18n="deps.title">依赖状态</span><span id="deps-count"></span></summary>
         <div class="deps-list" id="deps-list"><span class="deps-empty" data-i18n="deps.loading">检测中…</span></div>
         <button class="btn quiet deps-fix" id="deps-fix-btn" data-i18n="deps.fix">查看安装命令</button>
-      </div>
+      </details>
       <div class="foot" id="nav-foot" data-i18n="nav.foot.no_cluster">未配置集群</div>
     </div>
   </div>
@@ -379,7 +380,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
 
     <div class="workspace-context-scroll" aria-label="当前工作上下文">
       <label class="workspace-context-control context-select" data-context="project">
-        <span class="context-label">项目</span>
+        <span class="context-label" id="workspace-project-label">项目</span>
         <select class="context-value" id="workspace-project" aria-label="当前项目" title="切换当前项目">
           <option value="">未选择项目</option>
         </select>
@@ -406,6 +407,12 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
 
     <div class="workspace-context-tools">
       <span class="workspace-dirty" id="workspace-dirty" role="status" hidden>未保存</span>
+      <button class="shell-tool-button" id="finder-toggle" type="button" aria-haspopup="dialog"
+        aria-label="搜索页面和项目" aria-keyshortcuts="Control+k Meta+k"
+        data-i18n-aria-label="finder.open" title="Ctrl + K">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+        <span data-i18n="finder.short">搜索</span><kbd>Ctrl K</kbd>
+      </button>
       <button class="shell-tool-button" id="activity-toggle" type="button"
         aria-label="打开活动中心" aria-controls="activity-drawer" aria-expanded="false">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h10"/><circle cx="18" cy="19" r="2"/></svg>
@@ -440,67 +447,66 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
   <div class="conn-banner" id="conn-banner"></div>
 
   <section class="page" data-page="dashboard" id="page-dashboard">
-    <div class="pagebar">
-      <div class="lattice-wm"></div>
-      <h1 data-i18n="dashboard.title">仪表盘</h1>
-      <span class="stats" id="db-stats">加载中…</span>
+    <div class="studio-banner">
+      <div class="studio-heading">
+        <div class="studio-eyebrow" aria-hidden="true">VASP <span>/</span> CATALYST STUDIO</div>
+        <h1 data-i18n="dashboard.title">研究工作台</h1>
+        <span id="db-stats" class="stats" aria-live="polite">加载中…</span>
+      </div>
+      <div class="studio-banner-actions">
+        <button class="btn" id="db-import-results" type="button" data-scene="pages.project">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+          <span data-i18n="dashboard.quick_import">导入结果</span>
+        </button>
+        <button class="btn" id="db-explore" type="button" aria-controls="db-explorer">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+          <span data-i18n="dashboard.open_explorer">跨项目检索</span>
+        </button>
+        <button class="btn" id="db-refresh" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.5 7M20 4v7h-7"/></svg>
+          <span data-i18n="dashboard.refresh">刷新概览</span>
+        </button>
+      </div>
     </div>
+    <div class="errbar" id="db-error" role="status" hidden></div>
+    <div class="db-nums" id="db-nums"></div>
 
-    <!-- 默认任务入口:先问用户手里有什么,再进入对应向导。高级页面仍可从左侧直达。 -->
-    <div class="card start-here" id="db-start-here">
+    <section class="start-here" id="db-start-here" aria-labelledby="db-start-heading">
       <div class="start-copy">
-        <span class="start-kicker">从这里开始</span>
-        <h2>你现在手里有什么？</h2>
-        <p>选择最符合当前情况的一项。软件会检查文件、只展示下一步，不要求你先理解全部页面。</p>
-      </div>
-      <div class="start-flow" aria-label="推荐流程">
-        <span><b>1</b>选择数据</span><i></i><span><b>2</b>软件预检</span><i></i>
-        <span><b>3</b>提交或导入</span><i></i><span><b>4</b>生成报告</span>
-      </div>
-      <div class="start-actions" id="db-start-actions">
-        <button class="start-action" id="db-start-new">
-          <b>从结构开始新计算</b><span>建模 → 生成输入 → 提交集群</span>
-        </button>
-        <button class="start-action primary" id="db-start-inputs">
-          <b>我已有 VASP 四件套</b><span>选择整个文件夹，检查后直接加入待提交作业</span>
-        </button>
-        <button class="start-action primary" id="db-start-results">
-          <b>我已有算好的结果</b><span>整文件夹导入；自动识别吸附体系与锂硫参考态并生成报告</span>
-        </button>
-        <button class="start-action quiet" id="db-start-existing">
-          <b>继续已有任务</b><span>查看提交、运行、失败恢复与拉回结果</span>
+        <h2 id="db-start-heading" data-i18n="dashboard.launch">快速开始</h2>
+        <button class="btn quiet" id="db-change-mode" type="button">
+          <span id="db-current-mode"></span><span data-i18n="dashboard.actions.change">切换模式</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
         </button>
       </div>
-      <div class="start-note">推荐直接选择包含多个计算子目录的根文件夹；识别不确定时，软件只会请你确认角色，不会替你猜科学含义。</div>
-    </div>
-
-    <section class="card research-explorer-host" data-research-explorer-host="home"
-      aria-labelledby="rex-home-title">
-      <div class="research-explorer-fallback">
-        <span class="research-explorer-kicker">Research Explorer</span>
-        <h2 id="rex-home-title">跨项目研究浏览器</h2>
-        <p>正在从本地权威 registry、project.yaml 与 job.yaml 构建可重建只读索引…</p>
-      </div>
+      <div class="start-actions" id="db-start-actions"></div>
     </section>
 
-    <!-- 取数失败错误条(不再假装 0 作业) -->
-    <div class="errbar" id="db-error" hidden></div>
-
-    <!-- 卡片 0:核时四卡(近30天作业数 / 近30天核时 / 剩余核时 / 实时监控状态) -->
-    <div class="db-nums" id="db-overview">
-      <div class="db-num"><b id="ov-jobs30">—</b><span data-i18n="overview.jobs30">近 30 天作业数</span></div>
-      <div class="db-num"><b id="ov-ch30">—</b><span data-i18n="overview.ch30">近 30 天核时(估算)</span></div>
-      <div class="db-num"><b id="ov-used30">—</b><span data-i18n="overview.used30">近 30 天实耗核时</span></div>
-      <div class="db-num ok"><b id="ov-remain">—</b><span data-i18n="overview.remain">剩余核时(预算 − 已花)</span></div>
-      <div class="db-num mon"><b id="ov-monitor">—</b><span data-i18n="overview.monitor">实时监控</span></div>
+    <div class="db-grid">
+      <section class="card studio-recent">
+        <div class="studio-card-title">
+          <h2 data-i18n="dashboard.go_activity">最近活动</h2>
+          <button class="btn quiet" type="button" data-goto="jobs" data-all-jobs data-scene="pages.jobs">
+            <span data-i18n="dashboard.go_jobs">全部作业</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
+          </button>
+        </div>
+        <div id="db-recent"><div class="db-empty">加载中…</div></div>
+      </section>
+      <section class="card studio-todo">
+        <div class="studio-card-title"><h2 data-i18n="dashboard.follow_up">待处理</h2></div>
+        <div id="db-todo"><div class="db-empty">加载中…</div></div>
+        <div class="db-quick">
+          <button class="btn db-qbtn" id="db-go-generate" data-scene="pages.generate" data-i18n="dashboard.quick.new">生成输入</button>
+          <button class="btn db-qbtn" id="db-go-project" data-scene="pages.project" data-i18n="dashboard.quick.project">项目分析</button>
+          <button class="btn db-qbtn" id="db-go-queue" data-scene="pages.jobs" data-i18n="dashboard.quick.queue">查看队列</button>
+        </div>
+      </section>
     </div>
-
-    <!-- 卡片 1:作业状态汇总(大数字,点击跳作业页) -->
-    <div class="db-nums" id="db-nums"></div>
 
     <!-- 卡片:项目管线(每项目一行站点进度) -->
     <div class="card acc" data-acc="dashboard:pipeline" data-sum="生成 → 提交 → 分析 → 报告" data-i18n-sum="accordion.summary.dashboard.pipeline" id="db-pipeline-card" style="padding:12px;margin-bottom:10px">
-      <h2 class="db-h acc-h"><button type="button" class="acc-toggle">项目管线 <span class="sub" style="font-weight:400">生成 → 提交 → 监控 → 恢复 → 分析 → 报告</span></button></h2>
+      <h2 class="db-h acc-h"><button type="button" class="acc-toggle" data-i18n="dashboard.go_ops">项目管线</button></h2>
       <div id="db-automation" class="db-automation">
         <b>自动托管</b><span>正在读取后台状态…</span>
       </div>
@@ -512,33 +518,22 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
         <div id="db-campaign-list"></div>
       </div>
     </div>
-
-    <div class="db-grid">
-      <!-- 卡片 2:最近活动 -->
-      <div class="card" style="padding:12px">
-        <h2 class="db-h">最近活动</h2>
-        <div id="db-recent"><div class="db-empty">加载中…</div></div>
+    <section class="card studio-budget">
+      <div class="studio-card-title">
+        <h2 data-i18n="dashboard.go_overview">资源与用量</h2>
+        <button class="btn quiet" type="button" id="db-usage-details" aria-haspopup="dialog"
+                data-i18n="dashboard.usage.title">用量明细</button>
       </div>
-
-      <div>
-        <!-- 卡片 3:快捷入口 -->
-        <div class="card" style="padding:12px;margin-bottom:10px">
-        <h2 class="db-h">专业入口</h2>
-          <div class="db-quick">
-            <button class="btn db-qbtn" id="db-go-generate" data-scene="pages.generate"><b>生成四件套</b><span>POSCAR + INCAR 自动补全 POTCAR / KPOINTS</span></button>
-            <button class="btn db-qbtn" id="db-go-project" data-scene="pages.project"><b>结果分析 / 批量项目</b><span>任务解析 · 吸附能 ΔE 批量 · 出图成稿</span></button>
-            <button class="btn db-qbtn" id="db-go-queue" data-scene="pages.jobs"><b>集群队列</b><span>查看在队作业,认领终端手动提交的作业</span></button>
-          </div>
-        </div>
-
-        <!-- 卡片 4:待办 -->
-        <div class="card" style="padding:12px">
-          <h2 class="db-h">待办</h2>
-          <div id="db-todo"><div class="db-empty">加载中…</div></div>
-        </div>
+      <div class="db-nums" id="db-overview">
+        <div class="db-num"><b id="ov-jobs30">—</b><span data-i18n="overview.jobs30">近 30 天作业数</span></div>
+        <div class="db-num"><b id="ov-used30">—</b><span data-i18n="overview.used30">近 30 天核时估算</span></div>
+        <div class="db-num"><b id="ov-ch30">—</b><span data-i18n="overview.ch30">批次累计核时估算</span></div>
+        <div class="db-num ok"><b id="ov-remain">—</b><span data-i18n="overview.remain">预计剩余批次核时</span></div>
+        <div class="db-num mon"><b id="ov-monitor">—</b><span data-i18n="overview.monitor">实时监控</span></div>
       </div>
-    </div>
-
+      <p class="studio-note" data-i18n="dashboard.data.help">批次估算按完成比例计算。近 30 天用量按作业时间和核数折算，缺少记录的作业单列。</p>
+      <p class="studio-note" id="ov-missing" role="status" hidden></p>
+    </section>
     <div class="card acc" id="db-resume-card" data-acc="dashboard:resume"
          data-sum="设置 / 导入 / 报告草稿" data-i18n-sum="accordion.summary.dashboard.resume"
          data-acc-default="0" style="padding:12px;margin-top:10px">
@@ -551,6 +546,19 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
       <h2 class="db-h acc-h"><button type="button" class="acc-toggle">任务动态 <span class="sub" style="font-weight:400">自动托管最近事件</span></button></h2>
       <div id="db-feed" class="feed"><div class="db-empty">自动托管开启后，这里显示每轮监控、续算、下载和报告事件</div></div>
     </div>
+    <details class="studio-explorer" id="db-explorer">
+      <summary><strong data-i18n="dashboard.open_explorer">跨项目检索</strong>
+        <span data-i18n="dashboard.explorer_hint">按元素、晶面、任务或证据状态查找结果</span></summary>
+    <section class="card research-explorer-host" data-research-explorer-host="home"
+      aria-labelledby="rex-home-title">
+      <div class="research-explorer-fallback">
+        <span class="research-explorer-kicker">Research Explorer</span>
+        <h2 id="rex-home-title">跨项目研究浏览器</h2>
+        <p>正在从本地权威 registry、project.yaml 与 job.yaml 构建可重建只读索引…</p>
+      </div>
+    </section>
+      <button id="db-top" class="btn quiet" type="button" data-i18n="dashboard.back_top">返回顶部</button>
+    </details>
   </section>
 
   <section class="page" data-page="structure" id="page-structure" hidden>
@@ -1623,12 +1631,29 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
       <span class="stats">按工作模式只显示本次计算需要的分析与报告工具</span>
     </div>
 
-    <section class="card research-explorer-host" data-research-explorer-host="project"
-      aria-labelledby="rex-project-title">
-      <div class="research-explorer-fallback">
-        <span class="research-explorer-kicker">Research Explorer</span>
-        <h2 id="rex-project-title">跨项目研究浏览器</h2>
-        <p>按项目、作业、方法与证据浏览；所有科学数值和聚合均由服务端定稿。</p>
+    <div class="pj-list-notice">
+      <span id="pj-list-warning" role="status" hidden></span>
+      <button type="button" class="btn" id="pj-list-retry" data-i18n="common.refresh" hidden>刷新</button>
+    </div>
+    <section class="card pj-overview" id="pj-overview" aria-labelledby="pj-overview-name" hidden>
+      <div class="pj-overview-heading">
+        <div>
+          <span class="project-empty-kicker" data-i18n="project.overview.current">当前项目</span>
+          <h2 id="pj-overview-name" data-i18n-raw></h2>
+        </div>
+        <div class="pj-overview-progress">
+          <label for="pj-progress" id="pj-progress-label"></label>
+          <progress id="pj-progress" hidden></progress>
+        </div>
+      </div>
+      <p id="pj-overview-next" role="status"></p>
+      <div class="pj-overview-actions">
+        <button class="btn primary" type="button" id="pj-overview-jobs" data-i18n="project.overview.jobs">查看项目作业</button>
+        <button class="btn" type="button" id="pj-overview-members" data-task="adsorption_project"
+          data-scene="cards.project.adsorption" data-i18n="project.overview.results">成员与结果</button>
+        <button class="btn" type="button" id="pj-overview-notes" data-i18n="project.overview.notes">研究笔记</button>
+        <button class="btn quiet" type="button" id="pj-overview-explore" data-i18n="dashboard.open_explorer">跨项目检索</button>
+        <button class="btn quiet" type="button" id="pj-overview-manage" data-i18n="project.lifecycle.kicker">项目位置与身份</button>
       </div>
     </section>
 
@@ -1656,27 +1681,6 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
         <div class="project-lifecycle-status" id="pj-adopt-status" role="status"></div>
         <button class="btn primary" type="button" id="pj-adopt-apply" disabled data-i18n="project.adopt.confirm">确认接管</button>
       </div>
-    </div>
-
-    <div class="card project-lifecycle-card" id="pj-lifecycle-card" hidden>
-      <div class="project-lifecycle-head">
-        <div>
-          <span class="project-empty-kicker" data-i18n="project.lifecycle.kicker">项目位置与身份</span>
-          <h2 data-i18n="project.lifecycle.title">克隆或移动当前项目</h2>
-          <p data-i18n="project.lifecycle.description">先选择目标父文件夹并完成预检；确认前不会复制、移动或改写注册表。</p>
-        </div>
-        <span class="project-identity-badge" id="pj-lifecycle-identity"></span>
-      </div>
-      <label class="project-lifecycle-name" for="pj-lifecycle-target-name">
-        <span data-i18n="project.lifecycle.folder_name">目标文件夹名</span>
-        <input class="ipt" id="pj-lifecycle-target-name" maxlength="96" autocomplete="off">
-      </label>
-      <div class="project-lifecycle-actions">
-        <button class="btn" type="button" id="pj-clone-preflight" data-i18n="project.lifecycle.clone">选择位置并预检克隆</button>
-        <button class="btn" type="button" id="pj-move-preflight" data-i18n="project.lifecycle.move">选择位置并预检移动</button>
-        <button class="btn primary" type="button" id="pj-lifecycle-apply" disabled data-i18n="project.lifecycle.apply">确认执行</button>
-      </div>
-      <div class="project-lifecycle-status" id="pj-lifecycle-status" role="status"></div>
     </div>
 
     <div class="ana-bar">
@@ -2154,6 +2158,35 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
       </div>
       <div id="pj-draft-out"></div>
     </div>
+
+    <details class="studio-explorer" id="pj-explorer">
+      <summary><strong data-i18n="dashboard.open_explorer">跨项目检索</strong>
+        <span data-i18n="dashboard.explorer_hint">按元素、晶面、任务或证据状态查找结果</span></summary>
+      <section class="card research-explorer-host" data-research-explorer-host="project"
+        aria-labelledby="rex-project-title">
+        <div class="research-explorer-fallback">
+          <h2 id="rex-project-title" data-i18n="research.title">跨项目研究浏览器</h2>
+        </div>
+      </section>
+    </details>
+
+    <details class="studio-explorer" id="pj-lifecycle-card" hidden>
+      <summary><strong data-i18n="project.lifecycle.title">克隆或移动当前项目</strong>
+        <span id="pj-lifecycle-identity" class="mono"></span></summary>
+      <div class="card project-lifecycle-card">
+        <p data-i18n="project.lifecycle.description">先选择目标父文件夹并完成预检；确认前不会复制、移动或改写注册表。</p>
+        <label class="project-lifecycle-name" for="pj-lifecycle-target-name">
+          <span data-i18n="project.lifecycle.folder_name">目标文件夹名</span>
+          <input class="ipt" id="pj-lifecycle-target-name" maxlength="96" autocomplete="off">
+        </label>
+        <div class="project-lifecycle-actions">
+          <button class="btn" type="button" id="pj-clone-preflight" data-i18n="project.lifecycle.clone">选择位置并预检克隆</button>
+          <button class="btn" type="button" id="pj-move-preflight" data-i18n="project.lifecycle.move">选择位置并预检移动</button>
+          <button class="btn primary" type="button" id="pj-lifecycle-apply" disabled data-i18n="project.lifecycle.apply">确认执行</button>
+        </div>
+        <div class="project-lifecycle-status" id="pj-lifecycle-status" role="status"></div>
+      </div>
+    </details>
 
     <section class="rn-panel" id="rn-project-panel" data-research-notebook
       data-surface="project" aria-labelledby="rn-project-title" aria-busy="false">
@@ -2672,7 +2705,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
             <h3>1 数据范围</h3>
             <div class="rw-field">
               <span>当前项目</span>
-              <output id="rw-scope-project">—</output>
+              <output id="rw-scope-project" data-i18n-raw>—</output>
             </div>
             <label class="rw-check"><input type="checkbox" id="rw-stable-only"
               data-spec-path="scope.stable_only"> 仅包含稳定构型</label>
@@ -3216,7 +3249,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
         </div>
       </div>
       <dl class="assistant-context-grid">
-        <div><dt data-i18n="ai.context.project">项目</dt><dd id="assistant-context-project">未选择项目</dd></div>
+        <div><dt data-i18n="ai.context.project">项目</dt><dd id="assistant-context-project" data-i18n-raw>未选择项目</dd></div>
         <div><dt data-i18n="ai.context.task">任务</dt><dd id="assistant-context-task">未选择任务</dd></div>
         <div><dt data-i18n="ai.context.stage">阶段</dt><dd id="assistant-context-stage">—</dd></div>
         <div><dt data-i18n="ai.context.report">报告</dt><dd id="assistant-context-report">尚未检查</dd></div>
@@ -3371,14 +3404,34 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
 
 
   <section class="page" data-page="jobs" id="page-jobs" hidden>
-    <div class="pagebar">
-      <h1 data-i18n="jobs.title">作业</h1>
+    <div class="pagebar job-tool-heading">
+      <h1 id="job-tool-name" data-i18n-raw>作业</h1>
+      <button type="button" class="btn" id="job-tool-ledger" data-i18n="jobs.scope.all">查看全部作业</button>
       <span class="stats" id="jobs-stats">加载中…</span>
+      <button class="btn" type="button" id="jb-reload" data-i18n="jobs.ledger.reload"
+        title="重新读取本机作业记录，不连接集群" data-i18n-title="jobs.ledger.reload_hint">刷新台账</button>
+      <div id="jobs-project-scope" hidden>
+        <span id="jobs-project-label"></span>
+        <button type="button" class="btn quiet" id="jobs-show-all" data-i18n="jobs.scope.all">查看全部作业</button>
+      </div>
       <span class="sp" style="flex:1"></span>
       <label style="font-family:var(--mono);font-size:11.5px;color:var(--muted)">目标集群
         <select id="jobs-profile" class="ipt" style="width:auto;display:inline-block;padding:4px 8px;margin-left:4px"></select>
       </label>
     </div>
+    <section class="card workbench-tool" id="local-runner" tabindex="-1" aria-labelledby="job-tool-name">
+      <div class="tool-heading">
+        <h2 data-i18n="jobs.local.choose">选择本机作业</h2>
+        <button type="button" class="btn" id="local-refresh" data-i18n="common.refresh">刷新</button>
+      </div>
+      <div class="jobs-ledger-state" id="local-ledger-state" role="status" hidden></div>
+      <p data-i18n="jobs.local.help">选择快速导入且未绑定集群的作业，核对命令后再在本机启动。</p>
+      <div class="tool-controls">
+        <select class="ipt" id="local-job" aria-label="选择本机作业" data-i18n-aria-label="jobs.local.choose"></select>
+        <button class="btn" type="button" id="local-import" data-i18n="jobs.local.import">导入输入文件</button>
+      </div>
+      <div id="local-controls"></div>
+    </section>
     <div class="actions">
       <button class="btn primary" id="jb-submit" data-i18n="jobs.submit">上传并提交</button>
       <button class="btn" id="jb-status" data-i18n="jobs.status">查询状态</button>
@@ -3403,7 +3456,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
     </div>
 
     <!-- 快速批量提交:父目录递归发现；完整四件套导入；结构 + 共享 INCAR 自动补齐 -->
-    <div class="card acc qs-card" data-acc="jobs:quick" data-sum="父目录扫描 / POSCAR 自动补齐 / 批量提交" data-i18n-sum="accordion.summary.jobs.quick" data-acc-default="1" id="quick-submit-card" style="padding:12px;margin-bottom:12px">
+    <div class="card acc qs-card" data-acc="jobs:quick" data-sum="父目录扫描 / POSCAR 自动补齐 / 批量提交" data-i18n-sum="accordion.summary.jobs.quick" data-acc-default="0" id="quick-submit-card" style="padding:12px;margin-bottom:12px">
       <h2 class="gen-h acc-h"><button type="button" class="acc-toggle">通用快速提交（已有四件套或结构 + 共享 INCAR）</button></h2>
       <div class="sub" style="margin-bottom:8px">适用于独立 VASP 作业批量提交；Li-S 吸附项目请优先在“结果分析 → 吸附能全流程”使用一站式入口。</div>
       <div class="qs-guide">
@@ -3415,6 +3468,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
         <div class="gen-inrow">
           <button class="btn primary" id="qs-add-dir">选择父目录并扫描</button>
           <button class="btn" id="qs-add">追加单个输入文件</button>
+          <button type="button" class="btn" id="qs-recheck" data-i18n="jobs.quick.recheck" disabled>重新预检</button>
           <button class="btn quiet" id="qs-clearfiles">清空</button>
           <span class="sub" id="qs-count">0 个入口</span>
         </div>
@@ -3444,6 +3498,10 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
         </div>
       </div>
       <div class="qs-preview" id="qs-preview" aria-live="polite" hidden></div>
+      <div class="tool-controls" id="qs-preflight">
+        <p data-i18n="jobs.quick.read_only">预检只读取输入。核对缺项后，可在批量准备中生成作业。</p>
+        <button type="button" class="btn" id="qs-prepare" data-i18n="jobs.quick.prepare">去批量准备</button>
+      </div>
       <div class="gen-fld qs-output" style="margin-bottom:0">
         <span class="gen-lbl">第二步：确认预检后选择输出根目录。源目录不会被修改或覆盖</span>
         <div class="gen-inrow">
@@ -3455,11 +3513,24 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
       <div class="qs-next" id="qs-next" aria-live="polite" hidden>
         <div><b id="qs-next-title">作业已准备好</b><span id="qs-next-note">新作业已在下方自动勾选。</span></div>
         <button class="btn primary" id="qs-go-submit">下一步：提交已勾选作业</button>
+        <button class="btn primary" type="button" id="qs-review" data-i18n="jobs.quick.review">查看已准备的作业</button>
       </div>
     </div>
 
     <!-- 台账筛选 + 批量勾选取消 -->
     <div class="jobs-filterbar" id="jobs-filterbar">
+      <div class="job-search" role="search" data-i18n-title="jobs.search.temporary"
+        title="仅在当前窗口搜索，不改变已选作业">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+        <input type="search" id="jf-search" class="ipt" maxlength="120" autocomplete="off"
+          aria-label="搜索作业" data-i18n-aria-label="jobs.search.label"
+          placeholder="作业名、项目、任务或作业号" data-i18n-ph="jobs.search.hint">
+        <button type="button" class="shell-icon-button" id="jf-clear" aria-label="清空搜索"
+          data-i18n-aria-label="jobs.search.clear" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <output id="jf-matches" for="jf-search" aria-live="polite" hidden></output>
       <label class="jf-lbl">集群
         <select id="jf-cluster" class="ipt"><option value="" data-i18n="jobs.filter.all_cluster">全部集群</option></select></label>
       <label class="jf-lbl"><span data-i18n="jobs.filter.status">状态</span>
@@ -3470,6 +3541,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
           <option value="done" data-i18n="jobs.filter.done">完成</option>
           <option value="fail" data-i18n="jobs.filter.fail">失败</option>
           <option value="need" data-i18n="jobs.filter.need">需人工</option>
+          <option value="attention" data-i18n="dashboard.jobs.attention">需处理</option>
         </select></label>
       <label class="jf-lbl"><span data-i18n="jobs.filter.sort">排序</span>
         <select id="jf-sort" class="ipt">
@@ -3701,6 +3773,18 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
       <span class="stats">LLM 智能分析 · 报告提示词 · 数据路径 · 外观与自动化</span>
     </div>
 
+    <section class="card workbench-tool" id="deps-overview" tabindex="-1" aria-labelledby="deps-overview-title">
+      <div class="tool-heading">
+        <h2 id="deps-overview-title" data-i18n="deps.title">依赖状态</h2>
+        <button class="btn" type="button" id="deps-refresh" data-i18n="common.refresh">刷新</button>
+      </div>
+      <p data-i18n="dependencies.help">查看当前环境中可用的组件。外部程序的路径可在波函数工具中设置。</p>
+      <ul id="deps-overview-list" aria-live="polite"></ul>
+      <div class="tool-controls">
+        <button type="button" class="btn primary" id="deps-guide" data-i18n="dependencies.guide">查看依赖说明</button>
+        <button type="button" class="btn" data-scene="pages.wavefunction" id="deps-tools" data-i18n="workspace.route.analyze_wavefunction">波函数工具</button>
+      </div>
+    </section>
     <!-- 最先决定本次做什么；切换只影响界面显隐，不删除、移动或提交已有任务。 -->
     <div class="card acc" id="set-workflow-card" data-acc="settings:workspace" data-sum="工作模式 / 计算引擎 / 本次计算类型" data-i18n-sum="accordion.summary.settings.workspace" data-acc-default="1" style="padding:12px;margin-bottom:10px">
       <h2 class="set-h acc-h"><button type="button" class="acc-toggle" data-i18n="settings.workspace.title">本次计算</button></h2>
@@ -3973,6 +4057,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
 <script src="vendor/3Dmol-min.js"></script>
 <script src="app.js"></script>
 <script src="workspace.js"></script>
+<script src="finder.js"></script>
 <script src="converge.js"></script>
 <script src="structure.js"></script>
 <script src="trajectory-player.js"></script>
@@ -3998,6 +4083,7 @@ try{var _t=localStorage.getItem('vcs.theme');if(['classic','paper','deep'].index
 <script src="ai.js"></script>
 <script src="taskcat.js"></script>
 <script src="deps.js"></script>
+<script src="usage.js"></script>
 <script src="ui.js"></script>
 </body>
 </html>

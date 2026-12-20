@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
-import hashlib
 import math
 import os
 import re
+
+from vcstudio.shared.digests import sha256_file
 
 
 _CLEAN_RE = re.compile(
@@ -410,8 +411,7 @@ def method_record(job_dir, manifest, label, *, source_snapshot=None):
             return str((item or {}).get('sha256') or '')
         path = os.path.join(str(job_dir), name)
         try:
-            with open(path, 'rb') as handle:
-                return hashlib.sha256(handle.read()).hexdigest()
+            return sha256_file(path)
         except OSError:
             return ''
 

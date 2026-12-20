@@ -20,7 +20,7 @@
   const JOB_TOKEN = /^[A-Za-z0-9._~:-]{1,160}$/;
   const ROUTE_TOKEN = /^[a-z0-9][a-z0-9._-]{0,79}$/;
   const AUTHORITY_TOKEN = /^[a-f0-9]{32}$/;
-  const JOB_STATUS_FILTERS = new Set(['queue', 'run', 'need', 'done', 'fail']);
+  const JOB_STATUS_FILTERS = new Set(['queue', 'run', 'need', 'done', 'fail', 'attention']);
   const REPORT_QUERY_KEYS = new Set(['project', 'spec', 'revision']);
   const ROUTE_QUERY_KEYS = Object.freeze({
     'run-jobs': new Set(['status', 'cluster']),
@@ -53,15 +53,16 @@
       path: () => '/prepare/structure' },
     'prepare-input': { area: 'prepare', page: 'generate', label: '输入', labelKey: 'workspace.route.prepare_input',
       path: () => '/prepare/input' },
-    'prepare-batch': { area: 'prepare', page: 'generate', label: '批量', labelKey: 'workspace.route.prepare_batch',
-      path: () => '/prepare/batch' },
+    'prepare-batch': { area: 'prepare', page: 'jobs', label: '批量', labelKey: 'workspace.route.prepare_batch',
+      path: () => '/prepare/batch', focus: '#qs-add-dir' },
     'prepare-templates': { area: 'prepare', page: 'generate', label: '模板', labelKey: 'workspace.route.prepare_templates',
       path: () => '/prepare/templates', focus: '#research-recipes-card' },
-    'prepare-preflight': { area: 'prepare', page: 'generate', label: '预检', labelKey: 'workspace.route.prepare_preflight',
-      path: () => '/prepare/preflight' },
+    'prepare-preflight': { area: 'prepare', page: 'jobs', label: '预检', labelKey: 'workspace.route.prepare_preflight',
+      path: () => '/prepare/preflight', focus: '#qs-add' },
 
     'run-jobs': { area: 'run', page: 'jobs', label: '作业', labelKey: 'workspace.route.run_jobs', path: () => '/jobs' },
-    'run-remote': { area: 'run', page: 'cluster', label: '远程', labelKey: 'workspace.route.run_remote', path: () => '/run/remote' },
+    'run-remote': { area: 'run', page: 'jobs', label: '远程文件', labelKey: 'workspace.route.run_remote',
+      path: () => '/run/remote', scenePage: 'cluster', focus: '#fm-path' },
 
     'analyze-energy': { area: 'analyze', page: 'analysis-workbench', label: '能量与稳定性', labelKey: 'workspace.route.analyze_energy',
       path: c => `/projects/${projectToken(c)}/analysis/adsorption`,
@@ -78,6 +79,8 @@
     'analyze-charge': { area: 'analyze', page: 'analysis-workbench', label: '电荷与波函数', labelKey: 'workspace.route.analyze_charge',
       path: c => `/projects/${projectToken(c)}/analysis/charge`,
       analysisId: 'charge-wavefunction', scenePage: 'wavefunction', focus: '#aw-title' },
+    'analyze-wavefunction': { area: 'analyze', page: 'wavefunction', label: '波函数工具', labelKey: 'workspace.route.analyze_wavefunction',
+      path: () => '/analyze/wavefunction', standalone: true },
     'analyze-comparison': { area: 'analyze', page: 'analysis-workbench', label: '比较', labelKey: 'workspace.route.analyze_comparison',
       path: c => `/projects/${projectToken(c)}/analysis/comparison`,
       analysisId: 'multi-project-comparison', scenePage: 'project', focus: '#aw-title' },
@@ -112,13 +115,13 @@
     'environment-cluster': { area: 'environment', page: 'cluster', label: '集群', labelKey: 'workspace.route.environment_cluster',
       path: () => '/environment/cluster' },
     'environment-local': { area: 'environment', page: 'jobs', label: '本地运行器', labelKey: 'workspace.route.environment_local',
-      path: () => '/environment/local-runner' },
+      path: () => '/environment/local-runner', focus: '#local-runner' },
     'environment-dependencies': { area: 'environment', page: 'settings', label: '依赖', labelKey: 'workspace.route.environment_dependencies',
-      path: () => '/environment/dependencies', focus: '#deps-panel' },
+      path: () => '/environment/dependencies', focus: '#deps-overview' },
     'environment-paths': { area: 'environment', page: 'settings', label: '数据路径', labelKey: 'workspace.route.environment_paths',
-      path: () => '/environment/data-paths' },
-    'environment-templates': { area: 'environment', page: 'settings', label: '模板', labelKey: 'workspace.route.environment_templates',
-      path: () => '/environment/templates' },
+      path: () => '/environment/data-paths', focus: '#set-potcar' },
+    'environment-templates': { area: 'environment', page: 'cluster', label: '提交模板', labelKey: 'workspace.route.environment_templates',
+      path: () => '/environment/templates', focus: '#cl-template' },
     'environment-settings': { area: 'environment', page: 'settings', label: '设置', labelKey: 'workspace.route.environment_settings',
       path: () => '/environment/settings' },
   });
@@ -145,11 +148,13 @@
       { route: 'prepare-preflight', label: '预检' },
     ],
     run: [
-      { route: 'run-jobs', label: '待处理', labelKey: 'workspace.jobs.queue', query: { status: 'queue' } },
+      { route: 'run-jobs', label: '全部作业', labelKey: 'dashboard.go_jobs' },
+      { route: 'run-jobs', label: '排队中', labelKey: 'workspace.jobs.queue', query: { status: 'queue' } },
       { route: 'run-jobs', label: '运行中', labelKey: 'workspace.jobs.run', query: { status: 'run' } },
-      { route: 'run-jobs', label: '需关注', labelKey: 'workspace.jobs.need', query: { status: 'need' } },
+      { route: 'run-jobs', label: '需处理', labelKey: 'dashboard.jobs.attention', query: { status: 'attention' } },
+      { route: 'run-jobs', label: '需人工', labelKey: 'workspace.jobs.need', query: { status: 'need' } },
       { route: 'run-jobs', label: '已完成', labelKey: 'workspace.jobs.done', query: { status: 'done' } },
-      { route: 'run-remote', label: '远程' },
+      { route: 'run-remote', label: '远程文件' },
     ],
     analyze: [
       { route: 'analyze-energy', label: '能量与稳定性' },
@@ -157,8 +162,10 @@
       { route: 'analyze-kinetics', label: '微观动力学' },
       { route: 'analyze-electronic', label: '电子结构' },
       { route: 'analyze-charge', label: '电荷与波函数' },
+      { route: 'analyze-wavefunction', label: '波函数工具' },
       { route: 'analyze-comparison', label: '比较' },
       { route: 'analyze-custom', label: '自定义' },
+      { route: 'analyze-properties', label: '性质计算器' },
       { route: 'analyze-references', label: '外部参考', labelKey: 'workspace.route.analyze_references' },
     ],
     publish: [
@@ -174,14 +181,14 @@
       { route: 'environment-local', label: '本地运行器' },
       { route: 'environment-dependencies', label: '依赖' },
       { route: 'environment-paths', label: '数据路径' },
-      { route: 'environment-templates', label: '模板' },
+      { route: 'environment-templates', label: '提交模板' },
       { route: 'environment-settings', label: '设置' },
     ],
   });
 
   const LEGACY_ROUTE = Object.freeze({
     dashboard: 'home', structure: 'prepare-structure', generate: 'prepare-input',
-    jobs: 'run-jobs', project: 'project-overview', wavefunction: 'analyze-electronic',
+    jobs: 'run-jobs', project: 'project-overview', wavefunction: 'analyze-wavefunction',
     'analysis-workbench': 'analyze-energy',
     figures: 'publish-figures', cluster: 'environment-cluster',
     settings: 'environment-settings', ai: 'assistant',
@@ -401,6 +408,8 @@
   let currentRoute = null;
   let projects = [];
   let selectedProject = null;
+  let registryStatus = 'ready';
+  let listingRevision = 0;
   let remoteSaveTimer = null;
   let remoteSaveInFlight = null;
   let remoteSaveRequested = false;
@@ -490,7 +499,11 @@
     const path = def.path({ projectId: options.projectId || state.project_id });
     const url = new URL(path, 'https://vcstudio.local');
     const allowed = ROUTE_QUERY_KEYS[id] || new Set();
-    Object.entries(plainObject(options.query)).forEach(([key, value]) => {
+    // 发布页的项目属于查询串。切换项目时，旧项目的预设和版本也必须同时作废。
+    const query = plainObject(options.query);
+    const changed = options.projectId && query.project && query.project !== options.projectId;
+    Object.entries(query).forEach(([key, value]) => {
+      if (changed && REPORT_QUERY_KEYS.has(key)) return;
       const cleanKey = safeToken(key);
       const cleanValue = safeQueryValue(cleanKey, value);
       if (allowed.has(cleanKey) && cleanValue) {
@@ -516,6 +529,7 @@
       return { id, def: ROUTES[id], params, query, hash: safe };
     };
     if (path === '/home') return result('home');
+    if (path === '/analyze/wavefunction') return result('analyze-wavefunction');
 
     let match = path.match(/^\/projects\/([^/]+)\/(overview|members|workflow|runs|activity)$/);
     if (match) {
@@ -660,7 +674,7 @@
   }
 
   function isProjectRoute(route) {
-    return !!(route && (route.params.projectId || route.def.area === 'project' ||
+    return !!(route && !route.def.standalone && (route.params.projectId || route.def.area === 'project' ||
       route.def.area === 'analyze' || route.def.area === 'publish'));
   }
 
@@ -715,6 +729,9 @@
 
   function routeIsAvailable(def) {
     if (!def) return false;
+    if (def === ROUTES['prepare-templates'] && VCS.activeEngine && VCS.activeEngine !== 'vasp') {
+      return false;
+    }
     if (typeof VCS.canActivatePage === 'function') {
       if (!VCS.canActivatePage(def.page)) return false;
       return !def.scenePage || VCS.canActivatePage(def.scenePage);
@@ -755,7 +772,8 @@
     document.querySelectorAll('[data-route]').forEach(anchor => {
       const id = anchor.dataset.route;
       if (!ROUTES[id]) return;
-      anchor.setAttribute('href', routeHash(id));
+      const query = anchor.dataset.jobStatus ? { status: anchor.dataset.jobStatus } : {};
+      anchor.setAttribute('href', routeHash(id, { query }));
     });
   }
 
@@ -780,6 +798,7 @@
       anchor.dataset.area = def.area;
       anchor.dataset.page = def.page;
       anchor.dataset.scene = 'pages.' + def.page;
+      if (item.query && item.query.status) anchor.dataset.jobStatus = item.query.status;
       anchor.href = routeHash(item.route, { query: item.query });
       anchor.textContent = tr(item.labelKey || def.labelKey, item.label || def.label);
       const key = item.route === 'run-jobs'
@@ -808,10 +827,11 @@
     document.body.dataset.workspaceArea = area;
     document.body.dataset.activeArea = area;
     document.body.dataset.workspacePage = route.def.page;
+    document.body.dataset.workspaceRoute = route.id;
     document.title = `${tr(route.def.labelKey, route.def.label)} · VASP Catalyst Studio`;
   }
 
-  function applyRouteControls(route) {
+  function applyRouteControls(route, options = {}) {
     const analysisId = route.def.analysisId || route.def.analysis || '';
     const analysis = document.getElementById('analysis-type');
     if (route.def.page !== 'analysis-workbench' && analysis && route.def.analysis &&
@@ -822,6 +842,13 @@
     }
     if (analysisId) state.analysis_id = analysisId;
 
+    const resetJobs = route.def.page === 'jobs' && options.resetJobFilters === true;
+    if (resetJobs) {
+      state.filters.job_status = '';
+      state.filters.job_cluster = '';
+      const search = document.getElementById('jf-search');
+      if (search) search.value = '';
+    }
     const filterStatus = route.query.status || state.filters.job_status || '';
     const status = document.getElementById('jf-status');
     if (status && Array.from(status.options || []).some(option => option.value === filterStatus)) {
@@ -876,7 +903,8 @@
       const applied = await window.Project.selectById(hit.id);
       if (applied === false) return false;
     }
-    selectedProject = hit;
+    selectedProject = projects.find(project => project.id === hit.id) || null;
+    if (!selectedProject) return false;
     state.project_id = hit.id;
     if (previousProjectId !== hit.id) state.selected_job_id = '';
     renderContext();
@@ -899,6 +927,25 @@
     if (!wantedProject || wantedProject === 'current') return true;
     if (projects.some(project => project.id === wantedProject)) return true;
     return !!(options.allowUnresolvedProject && !projects.length);
+  }
+
+  // WebView2 suspends animation frames in hidden/minimized windows. Finish the
+  // navigation even if visibility changes after scheduling but before painting.
+  function waitForRouteFrame() {
+    if (document.hidden) return Promise.resolve();
+    return new Promise(resolve => {
+      const finish = () => {
+        document.removeEventListener?.('visibilitychange', onVisibility);
+        resolve();
+      };
+      const onVisibility = () => {
+        if (!document.hidden) return;
+        window.cancelAnimationFrame?.(frame);
+        finish();
+      };
+      document.addEventListener('visibilitychange', onVisibility);
+      const frame = requestAnimationFrame(finish);
+    });
   }
 
   async function applyRouteNow(route, options = {}) {
@@ -932,9 +979,9 @@
       if (analysisId) state.analysis_id = analysisId;
       renderRoute(route);
       renderContext();
-      applyRouteControls(route);
+      applyRouteControls(route, options);
       restorePanels();
-      if (route.def.page === 'jobs' && state.selected_job_id && window.Jobs &&
+      if (['project-runs', 'run-jobs'].includes(route.id) && state.selected_job_id && window.Jobs &&
           typeof window.Jobs.selectById === 'function') {
         const selectedJob = await window.Jobs.selectById(state.selected_job_id);
         if (selectedJob === false) state.selected_job_id = '';
@@ -947,15 +994,13 @@
       const hasExplicitFocus = !!(options.focusJobDir || options.focusSelector || route.def.focus);
       // 等页面显示与滚动提交到下一帧后再做显式聚焦；否则随后运行的标题聚焦会
       // 抢走深链目标（例如 Templates 卡片或指定 Job 行）的键盘焦点。
-      await new Promise(resolve => requestAnimationFrame(() => {
-        window.scrollTo({ top: restoreY, left: 0, behavior: 'auto' });
-        if (!hasExplicitFocus) focusPageHeading(route, options.source || 'route');
-        renderCompactActions();
-        resolve();
-      }));
+      await waitForRouteFrame();
       if (generation !== routeGeneration) {
         return { ok: false, focused: false, superseded: true };
       }
+      window.scrollTo({ top: restoreY, left: 0, behavior: 'auto' });
+      if (!hasExplicitFocus) focusPageHeading(route, options.source || 'route');
+      renderCompactActions();
       const focused = await VCS.focusNavigationTarget({
         focusJobDir: options.focusJobDir,
         focusSelector: options.focusSelector || route.def.focus,
@@ -1094,11 +1139,10 @@
       if (element) element.textContent = String(value == null || value === '' ? '—' : value);
     };
     set('assistant-context-project', selectedProject
-      ? selectedProject.name || selectedProject.id
+      ? projectLabels().get(selectedProject.id) || selectedProject.id
       : tr('ai.context.no_project', '未选择项目'));
-    set('assistant-context-task', VCS.activeCalculation ||
-      tr('ai.context.no_task', '未选择任务'));
-    set('assistant-context-stage', selectedProject && selectedProject.stage || '—');
+    set('assistant-context-task', taskLabel());
+    set('assistant-context-stage', stageLabel(selectedProject && selectedProject.stage) || '—');
     const reportState = selectedProject && (
       selectedProject.scientific_status || selectedProject.artifact_status ||
       selectedProject.report_status);
@@ -1111,42 +1155,101 @@
     });
   }
 
+  function stageLabel(value) {
+    const labels = {
+      generate: tr('workspace.stage.generate', '准备输入'),
+      submit: tr('workspace.stage.submit', '待提交'),
+      monitor: tr('workspace.stage.monitor', '监控中'),
+      recover: tr('workspace.stage.recover', '恢复中'),
+      analysis: tr('workspace.stage.analysis', '分析中'),
+      report_done: tr('workspace.stage.report_done', '已生成报告'),
+    };
+    return Object.prototype.hasOwnProperty.call(labels, value) ? labels[value] : '';
+  }
+
+  function taskLabel() {
+    const context = VCS.workspaceContext && VCS.workspaceContext.context;
+    if (context && context.calculation === VCS.activeCalculation && context.task_label) {
+      const lang = VCS.i18n && VCS.i18n.lang === 'en' ? 'en' : 'zh';
+      if (context.task_label[lang]) return context.task_label[lang];
+    }
+    return VCS.activeCalculation || tr('ai.context.no_task', '未选择任务');
+  }
+
+  // 仅供显示。名称和顺序均可变，控件值、路由、保存记录始终使用完整项目 ID。
+  // 先按浏览器可见的名称分组。后八位仍有冲突时，使用完整 ID，不依赖列表序号。
+  function projectLabels(rows = projects) {
+    const names = new Map();
+    const groups = new Map();
+    for (const row of rows) {
+      const id = safeToken(row && (row.project_id || row.id), PROJECT_TOKEN);
+      if (!id || id === 'current' || names.has(id)) continue;
+      const name = String(row.name || '').trim() || tr('workspace.context.unnamed', '未命名项目');
+      names.set(id, name);
+      const key = name.normalize('NFKC').replace(/\s+/g, ' ');
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(id);
+    }
+    for (const ids of groups.values()) {
+      if (ids.length < 2) continue;
+      const useFullId = new Set(ids.map(id => id.slice(-8))).size < ids.length;
+      for (const id of ids) {
+        names.set(id, names.get(id) + ' · ' + (useFullId ? id : id.slice(-8)));
+      }
+    }
+    return names;
+  }
+
   function renderContext() {
     const projectSelect = document.getElementById('workspace-project');
+    const unavailable = registryStatus === 'unavailable' ||
+      (registryStatus === 'degraded' && !selectedProject && !!state.project_id);
     if (projectSelect) {
-      const previous = projectSelect.value;
-      const signature = projects.map(project =>
+      const signature = String(unavailable) + '/' + (VCS.i18n && VCS.i18n.lang || '') + '/' + projects.map(project =>
         `${project.id}\u0000${project.name}\u0000${project.n_done}/${project.n_members}`).join('\u0001');
       if (projectSelect.dataset.optionsSignature !== signature) {
-        projectSelect.innerHTML = '<option value="">未选择项目</option>' + projects.map(project =>
-          `<option value="${VCS.esc(project.id)}">${VCS.esc(project.name || '未命名项目')} · ` +
-          `${VCS.esc(project.n_done)}/${VCS.esc(project.n_members)}</option>`).join('');
+        const labels = projectLabels();
+        projectSelect.innerHTML = '<option value="">' +
+          VCS.esc(unavailable ? tr('dashboard.data.unavailable', '数据暂不可用')
+            : tr('workspace.context.no_project', '未选择项目')) + '</option>' +
+          projects.map(project => {
+            const label = labels.get(project.id) || project.id;
+            const tag = label.endsWith(' · ' + project.id.slice(-8)) ? project.id.slice(-8) : '';
+            return `<option data-i18n-raw data-tag="${VCS.esc(tag)}" value="${VCS.esc(project.id)}">${VCS.esc(label)} · ` +
+              `${VCS.esc(project.n_done)}/${VCS.esc(project.n_members)}</option>`;
+          }).join('');
         projectSelect.dataset.optionsSignature = signature;
       }
-      const wanted = selectedProject && selectedProject.id || state.project_id || previous;
+      const wanted = selectedProject && selectedProject.id || state.project_id || '';
       if (projects.some(project => project.id === wanted)) projectSelect.value = wanted;
       else projectSelect.value = '';
+      const selected = projectSelect.selectedOptions && projectSelect.selectedOptions[0];
+      if (selected) projectSelect.title = selected.textContent;
+      projectSelect.disabled = registryStatus !== 'ready' && !projects.length;
+      const caption = document.getElementById('workspace-project-label');
+      if (caption) caption.dataset.projectTag = selected?.dataset?.tag || '';
     }
     const engine = document.getElementById('workspace-engine');
     if (engine) {
       const key = String(VCS.activeEngine || 'vasp').toUpperCase();
       engine.textContent = key;
-      engine.title = '当前生成意图的计算引擎；不改写已有作业事实';
+      engine.title = tr('workspace.context.engine_hint', '用于生成输入的引擎');
     }
     const task = document.getElementById('workspace-task');
     if (task) {
-      task.textContent = VCS.activeCalculation || '未选择任务';
-      task.title = '当前生成意图；项目成员可以包含不同实际任务类型';
+      task.textContent = taskLabel();
+      task.title = task.textContent + ' · ' +
+        tr('workspace.context.task_hint', '当前计划的任务，现有作业的类型保持不变');
     }
     const stage = document.getElementById('workspace-stage');
     if (stage) {
       const value = selectedProject && selectedProject.stage;
-      stage.textContent = value
-        ? tr('workspace.context.stage_value', '阶段 {stage}', { stage: value })
+      stage.textContent = unavailable ? tr('dashboard.data.unavailable', '数据暂不可用') : value
+        ? stageLabel(value) || tr('workspace.context.stage_unknown', '阶段未知')
         : (selectedProject
           ? tr('workspace.context.stage_unknown', '阶段未知')
           : tr('workspace.context.no_project', '未选择项目'));
-      stage.classList.toggle('warn', !!(selectedProject && selectedProject.needs_human));
+      stage.classList.toggle('warn', unavailable || !!(selectedProject && selectedProject.needs_human));
     }
     renderAssistantContext();
     renderActivity();
@@ -1183,6 +1286,20 @@
       };
     }).filter(Boolean);
   }
+
+  // A project-page refresh can finish after a shell read started. Keep the newer
+  // list, without changing the saved ID or treating an unreadable ID as deleted.
+  document.addEventListener('vcs:project-listing', event => {
+    const data = plainObject(event.detail);
+    if (!Array.isArray(data.projects) ||
+        !['ready','degraded','unavailable'].includes(data.status)) return;
+    listingRevision += 1;
+    registryStatus = data.status;
+    projects = normalizeProjectRows(data.projects, []);
+    selectedProject = projects.find(project => project.id === state.project_id) || null;
+    renderContext();
+    updateRouteLinks();
+  });
 
   async function syncLegacyProjectSelection() {
     if (!selectedProject || !window.Project) return true;
@@ -1229,6 +1346,7 @@
 
   async function refreshWorkspaceContext() {
     const refreshGeneration = ++contextRefreshGeneration;
+    const initialListingRevision = listingRevision;
     let adoptedRemoteRoute = false;
     lastContextRefreshAt = Date.now();
     if (remoteSaveInFlight) await remoteSaveInFlight;
@@ -1291,21 +1409,31 @@
       authorityId = serverAuthorityId;
       revision = serverRevision;
       remoteSaveBlocked = remoteDirtyHold;
-      projects = normalizeProjectRows(aggregated.projects || [], []);
+      if (initialListingRevision === listingRevision) {
+        const problems = new Set((Array.isArray(aggregated.degraded) ? aggregated.degraded : [])
+          .map(issue => issue?.kind));
+        registryStatus = problems.has('project_registry_unavailable') ? 'unavailable'
+          : problems.has('project_registry_incomplete') || problems.has('duplicate_project_id')
+            ? 'degraded' : 'ready';
+        projects = normalizeProjectRows(aggregated.projects, []);
+      }
     } else {
       const [listed, pipeline] = await Promise.all([
         VCS.call('proj_list'), VCS.call('pipeline_status'),
       ]);
       if (refreshGeneration !== contextRefreshGeneration) return;
-      projects = normalizeProjectRows((listed && listed.projects) || [],
-        (pipeline && pipeline.projects) || []);
+      if (initialListingRevision === listingRevision) {
+        registryStatus = listed?.status || (listed?.error ? 'unavailable' : 'ready');
+        projects = normalizeProjectRows((listed && listed.projects) || [],
+          (pipeline && pipeline.projects) || []);
+      }
     }
 
     const selectionRoute = adoptedRemoteRoute ? parseRoute(state.route) : currentRoute;
     const targetId = routeProject(selectionRoute) || state.project_id;
     if (targetId && targetId !== 'current') {
       selectedProject = projects.find(project => project.id === targetId) || null;
-      if (!selectedProject && projects.length && isProjectRoute(selectionRoute)) {
+      if (!selectedProject && registryStatus === 'ready' && projects.length && isProjectRoute(selectionRoute)) {
         if (dirtyScopes.size) {
           VCS.toast('当前项目已移动、删除或未注册；请先处理未保存内容', 'fail');
         } else {
@@ -1643,7 +1771,7 @@
       '.start-actions .start-action.primary:not([disabled])'));
     const actions = candidates
       .filter(button => {
-        if (button.closest('#compact-actions')) return false;
+        if (button.closest('#compact-actions') || (button.getClientRects && !button.getClientRects().length)) return false;
         if (button.closest('[hidden],[aria-hidden="true"],[data-scene-hidden],'
           + '[data-engine-hidden],[data-task-hidden],.acc[data-open="0"]')) return false;
         const style = typeof window.getComputedStyle === 'function'
@@ -1698,7 +1826,9 @@
       const applied = await apply(hit);
       if (applied === false || generation !== projectSwitchGeneration) return false;
     }
-    selectedProject = hit; state.project_id = id;
+    selectedProject = projects.find(project => project.id === id) || null;
+    if (!selectedProject) return false;
+    state.project_id = id;
     state.selected_job_id = ''; state.analysis_id = '';
     state.filters = {}; state.sort = {};
     persistLocal(); renderContext(); updateRouteLinks();
@@ -1712,7 +1842,7 @@
     }));
     if (currentRoute && isProjectRoute(currentRoute)) {
       await navigateRoute(currentRoute.id, { replace: true, force: true, projectId: id,
-        query: currentRoute.query, source: 'project-switch' });
+        source: 'project-switch' });
     }
     return true;
   }
@@ -1860,7 +1990,11 @@
         event.preventDefault();
         const linkedRoute = parseRoute(routeLink.hash || routeLink.getAttribute('href'));
         const query = linkedRoute ? linkedRoute.query : {};
-        await navigateRoute(routeLink.dataset.route, { query, source: 'navigation' });
+        await navigateRoute(routeLink.dataset.route, {
+          query, source: 'navigation',
+          resetJobFilters: ['run-jobs', 'project-runs'].includes(routeLink.dataset.route) &&
+            !!routeLink.closest('#workspace-subnav'),
+        });
         return;
       }
       const toggle = event.target.closest && event.target.closest('#nav-toggle');
@@ -1983,7 +2117,10 @@
       if (currentRoute) renderRoute(currentRoute);
       renderContext(); renderActivity();
     });
-    document.addEventListener('vcs:engine', renderContext);
+    document.addEventListener('vcs:engine', () => {
+      if (currentRoute) renderRoute(currentRoute);
+      renderContext();
+    });
     document.addEventListener('vcs:calculation', renderContext);
     document.addEventListener('vcs:pipeline-runtime', () => {
       renderContext(); renderActivity(); scheduleContextRefresh();
@@ -2065,6 +2202,8 @@
   const workspace = {
     schema: SCHEMA,
     routes: ROUTES,
+    routeIsAvailable,
+    projectLabels,
     get current() { return currentRoute; },
     get state() { return Object.assign({}, state); },
     get projects() { return projects.slice(); },

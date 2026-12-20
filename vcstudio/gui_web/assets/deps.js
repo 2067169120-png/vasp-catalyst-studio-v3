@@ -1,4 +1,4 @@
-// deps.js — 侧栏依赖状态 + 可复制安装命令 + 概览核时四卡。
+// deps.js — 侧栏依赖状态与可复制安装命令。
 // 依赖弹窗默认只给出明确命令，不在用户不可见的后台启动 pip。
 // 只依赖 app.js 的 VCS.*;插值走 VCS.esc,零 emoji。
 'use strict';
@@ -6,20 +6,48 @@
   const $ = id => document.getElementById(id);
   const tr = (key, fallback, params) => typeof VCS.t === 'function'
     ? VCS.t(key, params || {}, fallback) : fallback;
-  const State = { deps: [], runtimeInstallSupported: true, installNote: '' };
+  const State = { deps: [], runtimeInstallSupported: true, installNote: '', failed: false, generation: 0 };
   const RECOMMENDED = new Set(['rdkit', 'matplotlib', 'python-docx', 'pypdf']);
 
   // ── 侧栏依赖状态 ──
   async function loadDeps() {
-    const r = await VCS.call('deps_status');
+    const version = ++State.generation;
+    const refresh = $('deps-refresh');
+    if (refresh) refresh.disabled = true;
+    const r = await VCS.call('deps_status').catch(() => null);
+    if (version !== State.generation) return;
+    if (refresh) refresh.disabled = false;
     const box = $('deps-list');
     if (!box) return;
-    if (!r || r.ok === false) { box.innerHTML = '<span class="deps-empty">检测失败</span>'; return; }
-    State.deps = r.deps || [];
-    State.runtimeInstallSupported = r.runtime_install_supported !== false;
-    State.installNote = r.runtime_install_note || '';
+    State.failed = !r || r.ok === false || !!r.error || !Array.isArray(r.deps);
+    State.deps = State.failed ? [] : r.deps;
+    State.runtimeInstallSupported = !State.failed && r.runtime_install_supported !== false;
+    State.installNote = r?.runtime_install_note || '';
+    renderDeps();
+  }
+
+  function renderDeps() {
+    const box = $('deps-list');
+    if (!box) return;
+    const count = $('deps-count');
+    const list = $('deps-overview-list');
     const fix = $('deps-fix-btn');
+    const guide = $('deps-guide');
+    if (fix) fix.disabled = State.failed;
+    if (guide) guide.disabled = State.failed;
+    if (State.failed) {
+      if (count) count.textContent = '—';
+      box.innerHTML = '<span class="deps-empty">检测失败</span>';
+      if (list) list.textContent = tr('dashboard.data.unavailable', '数据暂不可用');
+      return;
+    }
+    if (count) count.textContent = State.deps.filter(d => d.available).length + ' / ' + State.deps.length;
     if (fix) fix.textContent = State.runtimeInstallSupported ? '查看 / 复制安装命令' : '查看依赖说明';
+    if (list) list.innerHTML = State.deps.map(dep => {
+      const status = dep.available ? tr('dependencies.ready', '可用') : tr('dependencies.missing', '未检测到');
+      return `<li><strong data-i18n-raw>${VCS.esc(dep.name)}</strong>` +
+        `<span class="pill ${dep.available ? 'ok' : 'q'}">${VCS.esc(status)}</span></li>`;
+    }).join('');
     box.innerHTML = State.deps.map(d =>
       `<div class="deps-item ${d.available ? 'ok' : 'bad'}" title="${VCS.esc(d.detail || '')}">` +
       `<span class="dot"></span><span class="dnm">${VCS.esc(d.name)}</span>` +
@@ -166,43 +194,19 @@
     copyButton = buttons[buttons.length - 1] || null;
   }
 
-  // ── 概览核时四卡 ──
-  async function loadOverview() {
-    const r = await VCS.call('overview_stats');
-    if (!r || r.ok === false) return;
-    const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
-    set('ov-jobs30', r.jobs_30d != null ? r.jobs_30d : '—');
-    set('ov-ch30', r.core_hours_30d != null ? Math.round(r.core_hours_30d) : '—');
-    // v3.3.0 实耗核时:时间戳×提交核数(与预算估算并列的独立口径;缺数据作业单列不编数)
-    set('ov-used30', r.used_core_hours_30d != null ? Math.round(r.used_core_hours_30d) : '—');
-    const usedEl = $('ov-used30');
-    if (usedEl) {
-      const unknown = r.usage_unknown_n ? tr('overview.usage.unknown_suffix',
-        '；另有 {count} 个作业缺核数/时间戳未计入', { count: r.usage_unknown_n }) : '';
-      usedEl.title = tr('overview.usage.tooltip',
-        '实耗 =（RUNNING→终态）时长 × 提交核数；在跑作业实时累计{unknown}', { unknown });
-    }
-    set('ov-remain', r.remaining_core_hours != null ? Math.round(r.remaining_core_hours) : '∞');
-    const mon = r.monitor || {};
-    set('ov-monitor', mon.status || '—');
-    const monEl = $('ov-monitor');
-    if (monEl && mon.active) monEl.title = tr('overview.monitor.summary',
-      '运行 {running} · 排队 {queued}', {
-        running: mon.running || 0, queued: mon.queued || 0,
-      });
-  }
-
   // ── 初始化 ──
   let inited = false;
   function init() {
     if (inited) return; inited = true;
     const fix = $('deps-fix-btn');
     if (fix) fix.addEventListener('click', openInstallModal);
+    $('deps-refresh')?.addEventListener('click', loadDeps);
+    $('deps-guide')?.addEventListener('click', openInstallModal);
+    $('deps-tools')?.addEventListener('click', () =>
+      VCS.workspace.navigateRoute('analyze-wavefunction', { source: 'dependencies' }));
+    document.addEventListener('vcs:language', renderDeps);
     loadDeps();
   }
-  document.addEventListener('vcs:page', e => {
-    if (e.detail && e.detail.page === 'dashboard') loadOverview();
-  });
-  VCS.ready.then(() => { init(); loadOverview(); });
-  window.Deps = { reload: loadDeps, reloadOverview: loadOverview };
+  VCS.ready.then(init);
+  window.Deps = { reload: loadDeps, reloadOverview: () => window.Dashboard.refresh() };
 })();

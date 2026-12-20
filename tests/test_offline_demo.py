@@ -42,3 +42,19 @@ def test_demo_runs_offline_and_emits_artifacts(tmp_path):
     assert '吸附能 ΔE' in h
     assert 'ZBRENT' in h                      # 问题作业带诊断证据
     assert '方法学约定' in h
+
+
+def test_exported_demo_keeps_scientific_values_and_hides_reference_locations(tmp_path):
+    docx = pytest.importorskip('docx')
+    pypdf = pytest.importorskip('pypdf')
+    pytest.importorskip('reportlab')
+    _load_demo().main(str(tmp_path))
+    word = docx.Document(tmp_path / 'report.docx')
+    rows = [[cell.text for cell in row.cells] for row in word.tables[0].rows[1:]]
+    assert {row[6] for row in rows} == {'ref_S8'}
+    assert all(row[4] == '—' for row in rows if row[2] == 'UNCONVERGED')
+    pdf = '\n'.join(page.extract_text() for page in pypdf.PdfReader(tmp_path / 'report.pdf').pages)
+    assert 'offline_analysis' not in pdf and 'ref_S8' in pdf
+    assert 'ΔE=E(slab+ads)−E(slab)−E(ref)' in ''.join(pdf.split())
+    for text in ['-245.000000', '-2.500000', '-1.700000', 'UNCONVERGED', 'ads_Li2S8_zbrent']:
+        assert text in pdf

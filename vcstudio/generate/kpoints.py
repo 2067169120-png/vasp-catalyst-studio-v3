@@ -75,6 +75,25 @@ def recommend_kpoints(cell_vectors: list, calc_type: str = 'slab') -> list:
     return kpts
 
 
+def normalize_kpoints(values) -> list[int]:
+    """校验三维正整数网格。拒绝布尔值、截断小数和维数错误。"""
+    message = 'KPOINTS 必须是 3 个正整数。'
+    if isinstance(values, (str, bytes, dict, set, frozenset)):
+        raise ValueError(message)
+    try:
+        x, y, z = values
+        grid = []
+        for value in (x, y, z):
+            number = float(value)
+            if isinstance(value, bool) or not number.is_integer() or number <= 0:
+                raise ValueError
+            grid.append(int(number))
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError(message) from None
+    return grid
+
+
 def kpoints_str(kpts: list) -> str:
     """生成 KPOINTS 文件体(Gamma-centered 自动网格)。"""
-    return f'Automatic\n0\nGamma\n{kpts[0]} {kpts[1]} {kpts[2]}\n0 0 0\n'
+    x, y, z = normalize_kpoints(kpts)
+    return f'Automatic\n0\nGamma\n{x} {y} {z}\n0 0 0\n'

@@ -7,8 +7,6 @@ client/sftp 由调用方注入(GUI 经 connection.open_client;测试注入假件
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
-import functools
 import hashlib
 import json
 import math
@@ -18,21 +16,82 @@ import re
 import shlex
 import shutil
 import tempfile
-import threading
 import time
 
-from vcstudio.cluster import script_builder
-from vcstudio.cluster import diagnose
+from vcstudio.cluster import diagnose, script_builder
 from vcstudio.cluster.schedulers import (
-    JobScriptSpec, get_dialect, QUEUED, RUNNING, GONE,
+    GONE,
+    QUEUED,
+    RUNNING,
+    JobScriptSpec,
+    get_dialect,
 )
 from vcstudio.engines.calcspec import ENGINE_RUN_CONTRACTS, get_run_contract
 from vcstudio.shared import manifest as manifest_mod
-from vcstudio.shared.execution_environment import (
-    from_cluster_profile, validate_execution_environment,
-)
 from vcstudio.shared.scientific_inputs import (
-    closure_record_matches, recorded_closure, resolve_input_closure,
+    closure_record_matches,
+    recorded_closure,
+    resolve_input_closure,
+)
+
+
+# 保留历史导入入口；锁、恢复日志、运行计划和 NEB 校验不反向依赖提交器。
+from .execution_plan import (
+    _ENGINE_LABELS,
+    _bind_execution_environment_locked,
+    _declared_input_files,
+    _engine_command_template,
+    _engine_task,
+    _execution_environment_issues,
+    _job_engine,
+    _local_vasp_icharg,
+    _missing_command_message,
+    _non_vasp_input_contract_issues,
+    _render_engine_command,
+    assert_profile_binding,
+    current_attempt_token,
+    profile_binding,
+    public_attempt_id,
+)
+from .execution_plan import bind_execution_environment as bind_execution_environment
+from .job_journal import _JOB_ACTION_JOURNAL_SCHEMA as _JOB_ACTION_JOURNAL_SCHEMA
+from .job_journal import (
+    _SUBMISSION_RECOVERY_SCHEMA,
+    UnknownRemoteJobOperation,
+    UnknownRemoteSubmission,
+    _clear_submission_recovery,
+    _job_action_request_sha256,
+    _mark_job_action_unknown,
+    _reconcile_job_action,
+    _reconcile_submission_recovery,
+    _start_job_action,
+    _update_job_action,
+    _valid_sha256,
+    _validate_correction_binding,
+    _validate_job_action_key,
+    _write_submission_recovery,
+)
+from .job_journal import ReplayedJobOperationFailure as ReplayedJobOperationFailure
+from .job_journal import _read_job_action_journal as _read_job_action_journal
+from .job_journal import _read_submission_recovery as _read_submission_recovery
+from .job_journal import _write_job_action_journal as _write_job_action_journal
+from .job_journal import replay_repair_continuation_locked as replay_repair_continuation_locked
+from .job_operations import JobOperationBusy as JobOperationBusy
+
+from .job_operations import (
+    _canonical_job_dir,
+    _serialized_job_argument,
+)
+from .job_operations import job_operation as job_operation
+from .neb_inputs import (
+    _NEB_FRAME_RE,
+    _assert_neb_image_authority,
+    _freeze_neb_image_authority,
+    _is_neb,
+    _neb_input_check,
+    _neb_local_frames,
+    _neb_n_images,
+    _read_incar_images,
 )
 
 SCRIPT_NAME = 'vcs_job.sh'
@@ -46,1287 +105,10 @@ _VASP_TASK_INPUTS = {
     'dimer': ('MODECAR',),
 }
 _SUPPORTED_ENGINES = tuple(ENGINE_RUN_CONTRACTS)
-_ENGINE_LABELS = {
-    'vasp': 'VASP',
-    'gaussian': 'Gaussian',
-    'cp2k': 'CP2K',
-    'castep': 'CASTEP',
-}
-_ENGINE_COMMAND_EXAMPLES = {
-    key: contract.command_example for key, contract in ENGINE_RUN_CONTRACTS.items()
-}
-# NEB 根目录共享文件(POSCAR 在各 image 子目录,不在根)
-_NEB_ROOT_FILES = ('INCAR', 'POTCAR', 'KPOINTS')
 _E0_RE = re.compile(r'E0=\s*([-+.\dEe]+)')
-_NEB_FRAME_RE = re.compile(r'^\d+$')
 # NEB 收敛标志(各 image 力收敛后 VASP 向 stdout 打印,与离子弛豫同串)
 _NEB_CONVERGED_MARK = 'reached required accuracy'
 _REMOTE_NAMESPACE_RE = re.compile(r'^[A-Za-z0-9_.-]{1,120}$')
-
-_JOB_LOCKS: dict[str, threading.RLock] = {}
-_JOB_LOCKS_GUARD = threading.Lock()
-_JOB_OPERATION_LOCK_FILE = '.vcstudio-job-operation.lock'
-_SUBMISSION_RECOVERY_FILE = '.vcstudio-submit-recovery.json'
-_SUBMISSION_RECOVERY_SCHEMA = 1
-_JOB_ACTION_JOURNAL_FILE = '.vcstudio-job-actions.json'
-_JOB_ACTION_JOURNAL_SCHEMA = 1
-_JOB_ACTION_STATUSES = {
-    'prepared', 'remote_accepted', 'succeeded', 'failed', 'unknown_remote_outcome',
-}
-_JOB_ACTION_UNRESOLVED = {'prepared', 'remote_accepted', 'unknown_remote_outcome'}
-_CORRECTION_JOURNAL_SCHEMA = 'vcstudio.correction-journal-link/v1'
-
-
-class JobOperationBusy(RuntimeError):
-    """A different process or thread currently owns a job mutation."""
-
-    code = 'job_busy'
-    busy = True
-    requires_manual_recovery = False
-
-
-class UnknownRemoteSubmission(RuntimeError):
-    """A scheduler may have accepted a job whose local identity is not durable."""
-
-    code = 'unknown_remote_submission'
-    busy = False
-    requires_manual_recovery = True
-
-    def __init__(self, message, *, recovery_status='unknown_remote_submission',
-                 scheduler_job_id=''):
-        super().__init__(message)
-        self.recovery_status = str(recovery_status or 'unknown_remote_submission')
-        self.scheduler_job_id = str(scheduler_job_id or '')
-
-
-class UnknownRemoteJobOperation(RuntimeError):
-    """A continue/cancel command may have reached the scheduler but is unresolved."""
-
-    code = 'unknown_remote_job_operation'
-    busy = False
-    requires_manual_recovery = True
-
-    def __init__(self, message, *, action='', recovery_status='unknown_remote_outcome',
-                 scheduler_job_id=''):
-        super().__init__(message)
-        self.action = str(action or '')
-        self.recovery_status = str(recovery_status or 'unknown_remote_outcome')
-        self.scheduler_job_id = str(scheduler_job_id or '')
-
-
-class ReplayedJobOperationFailure(RuntimeError):
-    """A durable operation key already has a terminal failed result."""
-
-    code = 'job_operation_failed'
-    busy = False
-    requires_manual_recovery = False
-    replayed = True
-
-
-def _canonical_job_dir(job_dir) -> str:
-    return os.path.normcase(os.path.realpath(os.path.abspath(os.path.normpath(str(job_dir)))))
-
-
-def _fsync_directory(path: str) -> None:
-    try:
-        flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
-        descriptor = os.open(path, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(descriptor)
-    except OSError:
-        pass
-    finally:
-        os.close(descriptor)
-
-
-@contextmanager
-def _exclusive_job_file_lock(job_dir, action, *, create_dir=False):
-    """Take a non-blocking OS lock on a stable per-job lock-file inode."""
-    root = _canonical_job_dir(job_dir)
-    if not os.path.isdir(root):
-        if create_dir:
-            os.makedirs(root, exist_ok=True)
-        else:
-            raise ValueError('作业目录不存在，无法执行远程操作')
-    lock_path = os.path.join(root, _JOB_OPERATION_LOCK_FILE)
-    try:
-        handle = open(lock_path, 'a+b')
-    except OSError as exc:
-        raise RuntimeError('作业操作锁不可用，未执行任何远程操作') from exc
-    locked = False
-    try:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b'\0')
-            handle.flush()
-            os.fsync(handle.fileno())
-        handle.seek(0)
-        try:
-            if os.name == 'nt':
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except (BlockingIOError, OSError) as exc:
-            raise JobOperationBusy(
-                f'{action}已跳过：该作业正在执行另一项提交/刷新/下载/续算操作') from exc
-        yield
-    finally:
-        if locked:
-            try:
-                handle.seek(0)
-                if os.name == 'nt':
-                    import msvcrt
-
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                # Closing the descriptor also releases the kernel lock.
-                pass
-        handle.close()
-
-
-@contextmanager
-def job_operation(job_dir, action='远程操作', *, create_dir=False):
-    """Serialize manifest/remote mutations for one job across all GUI processes.
-
-    The in-process lock rejects concurrent pywebview threads promptly.  The
-    stable advisory file lock is the authority across independent desktop/EXE
-    instances and covers the entire read-check-remote-write transaction.
-    """
-    key = _canonical_job_dir(job_dir)
-    with _JOB_LOCKS_GUARD:
-        lock = _JOB_LOCKS.setdefault(key, threading.RLock())
-    if not lock.acquire(blocking=False):
-        raise JobOperationBusy(
-            f'{action}已跳过：该作业正在执行另一项提交/刷新/下载/续算操作')
-    try:
-        with _exclusive_job_file_lock(key, action, create_dir=create_dir):
-            yield
-    finally:
-        lock.release()
-
-
-def _submission_recovery_path(job_dir) -> str:
-    return os.path.join(_canonical_job_dir(job_dir), _SUBMISSION_RECOVERY_FILE)
-
-
-def _durable_json_write(path: str, payload: dict) -> None:
-    parent = os.path.dirname(path)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f'.{os.path.basename(path)}.', suffix='.tmp', dir=parent)
-    try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as handle:
-            json.dump(payload, handle, ensure_ascii=False, sort_keys=True,
-                      separators=(',', ':'))
-            handle.write('\n')
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        _fsync_directory(parent)
-    finally:
-        try:
-            os.remove(temporary)
-        except FileNotFoundError:
-            pass
-
-
-def _read_submission_recovery(job_dir) -> dict | None:
-    path = _submission_recovery_path(job_dir)
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, 'r', encoding='utf-8') as handle:
-            payload = json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UnknownRemoteSubmission(
-            '提交恢复记录不可读；为避免重复提交，必须人工核对调度器后再处理。',
-            recovery_status='invalid_recovery_journal') from exc
-    valid_statuses = {
-        'preparing', 'submitting', 'remote_accepted',
-        'unknown_remote_submission',
-    }
-    neb_hashes = payload.get('neb_image_poscar_sha256') \
-        if isinstance(payload, dict) else None
-    neb_hashes_valid = (
-        neb_hashes is None
-        or (isinstance(neb_hashes, dict) and 3 <= len(neb_hashes) <= 1000
-            and all(re.fullmatch(r'[0-9]{2,4}', str(key or ''))
-                    and re.fullmatch(r'[0-9a-f]{64}', str(value or ''))
-                    for key, value in neb_hashes.items())
-            and list(neb_hashes) == [
-                f'{index:02d}' for index in range(len(neb_hashes))]))
-    if (not isinstance(payload, dict)
-            or payload.get('schema') != _SUBMISSION_RECOVERY_SCHEMA
-            or payload.get('status') not in valid_statuses
-            or not isinstance(payload.get('transaction_id'), str)
-            or (payload.get('incar_sha256') is not None
-                and re.fullmatch(
-                    r'[0-9a-f]{64}', str(payload.get('incar_sha256') or ''))
-                is None)
-            or not neb_hashes_valid):
-        raise UnknownRemoteSubmission(
-            '提交恢复记录无效；为避免重复提交，必须人工核对调度器后再处理。',
-            recovery_status='invalid_recovery_journal')
-    return payload
-
-
-def _write_submission_recovery(job_dir, payload: dict) -> None:
-    _durable_json_write(_submission_recovery_path(job_dir), payload)
-
-
-def _clear_submission_recovery(job_dir) -> None:
-    path = _submission_recovery_path(job_dir)
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        return
-    _fsync_directory(os.path.dirname(path))
-
-
-def _job_action_journal_path(job_dir) -> str:
-    return os.path.join(_canonical_job_dir(job_dir), _JOB_ACTION_JOURNAL_FILE)
-
-
-def _validate_job_action_key(value) -> str:
-    key = str(value or '').strip()
-    if key and (len(key) > 128
-                or not re.fullmatch(r'[A-Za-z0-9_.:-]{12,128}', key)):
-        raise ValueError('无效的作业操作请求标识')
-    return key
-
-
-def _validate_correction_binding(value, *, idempotency_key='') -> dict | None:
-    if value is None:
-        return None
-    required = {
-        'schema', 'correction_id', 'intent_record_hash', 'plan_id',
-        'plan_token_sha256', 'job_id', 'ledger_job_id', 'manifest_job_id',
-        'cas_anchor_sha256', 'idempotency_key',
-    }
-    if not isinstance(value, dict) or set(value) != required:
-        raise ValueError('续算 correction journal 绑定无效')
-    if value.get('schema') != _CORRECTION_JOURNAL_SCHEMA:
-        raise ValueError('续算 correction journal schema 无效')
-    if not re.fullmatch(r'[0-9a-f]{24}', str(value.get('correction_id') or '')):
-        raise ValueError('续算 correction id 无效')
-    for name in ('intent_record_hash', 'plan_id', 'plan_token_sha256',
-                 'cas_anchor_sha256'):
-        if not re.fullmatch(r'[0-9a-f]{64}', str(value.get(name) or '')):
-            raise ValueError(f'续算 correction {name} 无效')
-    for name in ('job_id', 'ledger_job_id', 'manifest_job_id'):
-        if (not isinstance(value.get(name), str) or not value[name]
-                or len(value[name]) > 160):
-            raise ValueError(f'续算 correction {name} 无效')
-    key = _validate_job_action_key(value.get('idempotency_key'))
-    if not key or idempotency_key and key != idempotency_key:
-        raise ValueError('续算 correction 与操作请求标识不一致')
-    if value['job_id'] != value['ledger_job_id']:
-        raise ValueError('续算 correction 与台账身份不一致')
-    return dict(value)
-
-
-def _empty_job_action_journal() -> dict:
-    return {'schema': _JOB_ACTION_JOURNAL_SCHEMA, 'operations': []}
-
-
-def _job_action_request_sha256(payload: dict) -> str:
-    encoded = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True,
-        separators=(',', ':')).encode('utf-8')
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _read_job_action_journal(job_dir) -> dict:
-    """Read and validate the durable continue/cancel operation ledger.
-
-    An unreadable journal is never treated as empty: doing so after a crash
-    could repeat a scheduler mutation whose result was already accepted.
-    """
-    path = _job_action_journal_path(job_dir)
-    if not os.path.isfile(path):
-        return _empty_job_action_journal()
-    try:
-        with open(path, 'r', encoding='utf-8') as handle:
-            payload = json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UnknownRemoteJobOperation(
-            '作业远端操作 journal 不可读；为避免重复续算/取消，必须人工核对调度器。',
-            recovery_status='invalid_journal') from exc
-    operations = payload.get('operations') if isinstance(payload, dict) else None
-    valid = (payload.get('schema') == _JOB_ACTION_JOURNAL_SCHEMA
-             if isinstance(payload, dict) else False)
-    valid = valid and isinstance(operations, list)
-    if valid:
-        for record in operations:
-            if (not isinstance(record, dict)
-                    or not isinstance(record.get('transaction_id'), str)
-                    or not record.get('transaction_id')
-                    or record.get('action') not in {
-                        'continue', 'tune_continue', 'cancel'}
-                    or record.get('status') not in _JOB_ACTION_STATUSES
-                    or not isinstance(record.get('source_job_id'), str)
-                    or record.get('idempotency_key') is not None
-                    and not isinstance(record.get('idempotency_key'), str)
-                    or record.get('request_sha256') is not None
-                    and (not isinstance(record.get('request_sha256'), str)
-                         or not re.fullmatch(
-                             r'[0-9a-f]{64}', record['request_sha256']))
-                    or record.get('intent_sha256') is not None
-                    and (not isinstance(record.get('intent_sha256'), str)
-                         or not re.fullmatch(
-                             r'[0-9a-f]{64}', record['intent_sha256']))
-                    or record.get('request') is not None
-                    and not isinstance(record.get('request'), dict)):
-                valid = False
-                break
-            request = record.get('request')
-            request_digest = str(record.get('request_sha256') or '')
-            if (request is not None
-                    and _job_action_request_sha256(request) != request_digest):
-                valid = False
-                break
-            try:
-                _validate_correction_binding(
-                    record.get('correction'),
-                    idempotency_key=str(record.get('idempotency_key') or ''))
-            except ValueError:
-                valid = False
-                break
-    if not valid:
-        raise UnknownRemoteJobOperation(
-            '作业远端操作 journal 无效；为避免重复续算/取消，必须人工核对调度器。',
-            recovery_status='invalid_journal')
-    return payload
-
-
-def _write_job_action_journal(job_dir, payload: dict) -> None:
-    _durable_json_write(_job_action_journal_path(job_dir), payload)
-
-
-def _job_action_attempt(manifest: dict | None, *, action: str,
-                        transaction_id: str = '', idempotency_key: str = '') -> dict | None:
-    attempts = (manifest or {}).get('attempts') if isinstance(manifest, dict) else None
-    if not isinstance(attempts, list):
-        return None
-    expected_action = {
-        'continue': 'contcar_restart',
-        'tune_continue': 'incar_tuned_restart',
-        'cancel': 'cancel',
-    }.get(action, '')
-    for attempt in reversed(attempts):
-        if not isinstance(attempt, dict) or attempt.get('action') != expected_action:
-            continue
-        if transaction_id and str(attempt.get('operation_transaction_id') or '') == transaction_id:
-            return attempt
-        if idempotency_key and str(attempt.get('idempotency_key') or '') == idempotency_key:
-            return attempt
-    return None
-
-
-def _current_scheduler_attempt(manifest: dict | None) -> dict | None:
-    """Return the newest attempt that owns the manifest's current scheduler id."""
-    current_job_id = str((manifest or {}).get('scheduler_job_id') or '')
-    attempts = (manifest or {}).get('attempts') if isinstance(manifest, dict) else None
-    if not current_job_id or not isinstance(attempts, list):
-        return None
-    return next((
-        attempt for attempt in reversed(attempts)
-        if isinstance(attempt, dict)
-        and str(attempt.get('job_id') or '') == current_job_id
-    ), None)
-
-
-def _job_action_replay(manifest: dict, action: str, evidence: dict) -> dict:
-    replay = dict(manifest)
-    replay[f'_{action}_replayed'] = True
-    if action == 'cancel':
-        replay['_cancelled_job_id'] = str(
-            evidence.get('target_job_id') or evidence.get('source_job_id') or '')
-    return replay
-
-
-def _job_action_generation_matches(manifest: dict, record: dict,
-                                   evidence: dict | None) -> bool:
-    if not evidence:
-        return False
-    if record.get('action') in {'continue', 'tune_continue'}:
-        if (str(record.get('request_sha256') or '') !=
-                str(evidence.get('operation_request_sha256') or '')):
-            return False
-        if (str(record.get('intent_sha256') or '') !=
-                str(evidence.get('operation_intent_sha256') or '')):
-            return False
-    current = str(manifest.get('scheduler_job_id') or '')
-    if record.get('action') in {'continue', 'tune_continue'}:
-        expected = str(record.get('result_job_id') or evidence.get('job_id') or '')
-        current_attempt = _current_scheduler_attempt(manifest)
-        record_transaction = str(record.get('transaction_id') or '')
-        evidence_transaction = str(
-            evidence.get('operation_transaction_id') or '')
-        authority = manifest.get('execution_authority')
-        authority_transaction = (
-            str(authority.get('transaction_id') or '')
-            if isinstance(authority, dict) else '')
-        authority_incar = (
-            _valid_sha256(authority.get('current_incar_sha256'))
-            if isinstance(authority, dict) else '')
-        evidence_incar = _valid_sha256(evidence.get('incar_sha256'))
-        authority_job_id = (
-            str(authority.get('scheduler_job_id') or '')
-            if isinstance(authority, dict) else '')
-        current_attempt_token = str(
-            (current_attempt or {}).get('attempt_token') or '')
-        evidence_attempt_token = str(evidence.get('attempt_token') or '')
-        if (not current_attempt or current_attempt is not evidence
-                or not record_transaction
-                or record_transaction != evidence_transaction
-                or authority_transaction != record_transaction
-                or authority_job_id != current
-                or not authority_incar
-                or authority_incar != evidence_incar
-                or not current_attempt_token
-                or current_attempt_token != evidence_attempt_token):
-            return False
-        request = record.get('request')
-        binding = manifest.get('cluster_binding')
-        cluster_fingerprint = (
-            str(binding.get('fingerprint') or '')
-            if isinstance(binding, dict) else '')
-        expected_profile = ''
-        expected_remote = ''
-        if isinstance(request, dict):
-            expected_profile = str(request.get('profile_fingerprint') or '')
-            expected_remote = str(request.get('remote_dir_sha256') or '')
-        expected_profile = expected_profile or str(
-            evidence.get('profile_fingerprint') or '')
-        expected_remote = expected_remote or str(
-            evidence.get('remote_dir_sha256') or '')
-        actual_remote = hashlib.sha256(
-            str(manifest.get('remote_dir') or '').encode('utf-8')).hexdigest()
-        if (not expected_profile or cluster_fingerprint != expected_profile
-                or not expected_remote or actual_remote != expected_remote):
-            return False
-    else:
-        expected = str(record.get('source_job_id') or
-                       evidence.get('target_job_id') or '')
-    return bool(expected and current == expected)
-
-
-def _job_action_unknown(record: dict, *, message: str | None = None):
-    action = str(record.get('action') or '')
-    label = {
-        'continue': '续算',
-        'tune_continue': '改参续算',
-        'cancel': '取消',
-    }.get(action, '远端操作')
-    status = str(record.get('status') or 'unknown_remote_outcome')
-    job_id = str(record.get('result_job_id') or record.get('source_job_id') or '')
-    raise UnknownRemoteJobOperation(
-        message or f'上次{label}的远端结果尚未安全落盘；已禁止自动重试，请人工核对调度器。',
-        action=action, recovery_status=status, scheduler_job_id=job_id)
-
-
-def _reconcile_job_action(job_dir, manifest: dict, action: str,
-                          idempotency_key: str, *,
-                          intent_sha256: str = '',
-                          correction_binding: dict | None = None) -> dict | None:
-    """Replay one completed key or reject every unresolved remote outcome."""
-    expected_correction = _validate_correction_binding(
-        correction_binding, idempotency_key=idempotency_key)
-    journal = _read_job_action_journal(job_dir)
-    changed = False
-    for record in journal['operations']:
-        if record.get('status') not in _JOB_ACTION_UNRESOLVED:
-            continue
-        if record.get('correction') != expected_correction:
-            _job_action_unknown(
-                record,
-                message='未完成的远端操作与 correction intent 不一致；'
-                '已禁止重放或再次提交。')
-        evidence = _job_action_attempt(
-            manifest, action=str(record.get('action') or ''),
-            transaction_id=str(record.get('transaction_id') or ''))
-        if (record.get('status') == 'remote_accepted'
-                and _job_action_generation_matches(manifest, record, evidence)):
-            # The manifest replacement is authoritative.  A crash while marking
-            # the journal terminal can be reconciled without another scheduler call.
-            record['status'] = 'succeeded'
-            record['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
-            changed = True
-            continue
-        _job_action_unknown(record)
-    if changed:
-        try:
-            _write_job_action_journal(job_dir, journal)
-        except OSError:
-            # The manifest already proves the exact transaction.  Retaining the
-            # remote_accepted record remains safe and will be reconciled again.
-            pass
-
-    if idempotency_key:
-        matches = [record for record in journal['operations']
-                   if str(record.get('idempotency_key') or '') == idempotency_key]
-        if matches:
-            record = matches[-1]
-            if record.get('action') != action:
-                raise ValueError('同一作业操作请求标识不能用于不同的远端动作')
-            stored_intent = str(record.get('intent_sha256') or '')
-            if intent_sha256 and stored_intent != intent_sha256:
-                subject = ('改参续算内容' if action == 'tune_continue'
-                           else '续算授权内容')
-                raise ValueError(f'同一作业操作请求标识不能用于不同的{subject}')
-            if record.get('correction') != expected_correction:
-                _job_action_unknown(
-                    record,
-                    message='远端操作 journal 与 correction intent 不一致；'
-                    '已禁止重放或再次提交。')
-            status = record.get('status')
-            if status == 'failed':
-                raise ReplayedJobOperationFailure(
-                    str(record.get('message') or '远端作业操作失败'))
-            if status == 'succeeded':
-                evidence = _job_action_attempt(
-                    manifest, action=action,
-                    transaction_id=str(record.get('transaction_id') or ''))
-                if not _job_action_generation_matches(manifest, record, evidence):
-                    _job_action_unknown(
-                        record,
-                        message='远端操作 journal 与当前作业代次不一致；'
-                        '已禁止用旧请求重放，请刷新后重新确认。')
-                return _job_action_replay(manifest, action, evidence)
-
-        # A successfully committed manifest remains sufficient if a user or
-        # maintenance tool removed only the bounded terminal journal history.
-        evidence = _job_action_attempt(
-            manifest, action=action, idempotency_key=idempotency_key)
-        if evidence:
-            evidence_intent = str(evidence.get('operation_intent_sha256') or '')
-            if intent_sha256 and evidence_intent != intent_sha256:
-                subject = ('改参续算内容' if action == 'tune_continue'
-                           else '续算授权内容')
-                raise ValueError(f'同一作业操作请求标识不能用于不同的{subject}')
-            if evidence.get('correction') != expected_correction:
-                raise UnknownRemoteJobOperation(
-                    '作业 attempt 与 correction intent 不一致；已禁止重放或再次提交。',
-                    action=action, recovery_status='correction_binding_mismatch')
-            fallback_record = {
-                'action': action,
-                'transaction_id': str(
-                    evidence.get('operation_transaction_id') or ''),
-                'request_sha256': str(
-                    evidence.get('operation_request_sha256') or ''),
-                'intent_sha256': str(
-                    evidence.get('operation_intent_sha256') or ''),
-                'source_job_id': str(
-                    evidence.get('prev_job_id') if action in {
-                        'continue', 'tune_continue'}
-                    else evidence.get('target_job_id') or ''),
-                'result_job_id': str(
-                    evidence.get('job_id') if action in {
-                        'continue', 'tune_continue'}
-                    else evidence.get('target_job_id') or ''),
-            }
-            if _job_action_generation_matches(manifest, fallback_record, evidence):
-                return _job_action_replay(manifest, action, evidence)
-            _job_action_unknown(
-                fallback_record,
-                message='作业操作请求属于旧的调度器代次；请刷新目标列表后重新确认。')
-    return None
-
-
-def _start_job_action(job_dir, action: str, idempotency_key: str,
-                      source_job_id: str, *, request: dict | None = None,
-                      request_sha256: str = '', intent_sha256: str = '',
-                      correction_binding: dict | None = None) -> dict:
-    correction = _validate_correction_binding(
-        correction_binding, idempotency_key=idempotency_key)
-    journal = _read_job_action_journal(job_dir)
-    # Reconciliation should have rejected every unresolved record.  Re-check
-    # before writing so this helper is safe if used by a future caller directly.
-    unresolved = [record for record in journal['operations']
-                  if record.get('status') in _JOB_ACTION_UNRESOLVED]
-    if unresolved:
-        _job_action_unknown(unresolved[-1])
-    terminal = [record for record in journal['operations']
-                if record.get('status') in {'succeeded', 'failed'}]
-    journal['operations'] = terminal[-63:]
-    now = time.strftime('%Y-%m-%dT%H:%M:%S')
-    record = {
-        'transaction_id': os.urandom(16).hex(),
-        'action': action,
-        'status': 'prepared',
-        'idempotency_key': idempotency_key or None,
-        'source_job_id': str(source_job_id or ''),
-        'result_job_id': None,
-        'created_at': now,
-        'updated_at': now,
-        'message': None,
-        'correction': correction,
-    }
-    if request is not None:
-        record['request'] = request
-        record['request_sha256'] = request_sha256
-        record['intent_sha256'] = intent_sha256
-    journal['operations'].append(record)
-    _write_job_action_journal(job_dir, journal)
-    return record
-
-
-def replay_repair_continuation_locked(job_dir, idempotency_key: str,
-                                      correction_binding: dict) -> dict | None:
-    """Replay exact durable continuation evidence without any remote seam.
-
-    The caller must hold :func:`job_operation` until its correction outcome is
-    durable, so the submitter journal and immutable audit pair form one local
-    crash-recovery critical section.
-    """
-    operation_key = _validate_job_action_key(idempotency_key)
-    binding = _validate_correction_binding(
-        correction_binding, idempotency_key=operation_key)
-    manifest = manifest_mod.load_manifest(job_dir)
-    if manifest is None:
-        raise ValueError('作业目录缺 job.yaml，无法重放修复审计')
-    if str(binding.get('manifest_job_id') or '') != str(
-            manifest.get('job_id') or binding.get('ledger_job_id') or ''):
-        raise UnknownRemoteJobOperation(
-            'job.yaml 与 correction intent 身份不一致；已禁止重放。',
-            action='continue', recovery_status='correction_binding_mismatch')
-    replay = _reconcile_job_action(
-        job_dir, manifest, 'continue', operation_key,
-        correction_binding=binding)
-    if replay is None or not replay.get('_continue_replayed'):
-        return None
-    return replay
-
-
-def _update_job_action(job_dir, record: dict, status: str, **fields) -> None:
-    journal = _read_job_action_journal(job_dir)
-    transaction_id = str(record.get('transaction_id') or '')
-    stored = next((item for item in journal['operations']
-                   if item.get('transaction_id') == transaction_id), None)
-    if stored is None:
-        raise OSError('作业远端操作 journal 丢失当前事务')
-    stored.update(fields)
-    stored['status'] = status
-    stored['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
-    if status in {'succeeded', 'failed'}:
-        stored['finished_at'] = stored['updated_at']
-    _write_job_action_journal(job_dir, journal)
-    record.update(stored)
-
-
-def _mark_job_action_unknown(job_dir, record: dict, message: str) -> None:
-    try:
-        _update_job_action(
-            job_dir, record, 'unknown_remote_outcome', message=str(message or ''))
-    except Exception:  # noqa: BLE001 - the fsynced prepared record is the safety gate
-        pass
-
-
-def _submission_attempt_for_key(manifest: dict | None, idempotency_key: str) -> dict | None:
-    if not idempotency_key or not isinstance(manifest, dict):
-        return None
-    attempts = manifest.get('attempts')
-    if not isinstance(attempts, list):
-        return None
-    for attempt in reversed(attempts):
-        if (isinstance(attempt, dict)
-                and str(attempt.get('idempotency_key') or '') == idempotency_key
-                and str(attempt.get('job_id') or '')):
-            return attempt
-    return None
-
-
-def _reconcile_submission_recovery(job_dir, manifest: dict | None,
-                                   idempotency_key: str) -> dict | None:
-    """Return an authoritative replay or fail closed on an uncertain submit."""
-    recovery = _read_submission_recovery(job_dir)
-    if recovery is None:
-        attempt = _submission_attempt_for_key(manifest, idempotency_key)
-        if attempt and str((manifest or {}).get('scheduler_job_id') or '') == \
-                str(attempt.get('job_id') or ''):
-            replay = dict(manifest)
-            replay['_submission_replayed'] = True
-            return replay
-        return None
-
-    if recovery.get('status') == 'preparing':
-        # The scheduler is unreachable in this phase, but the remote leaf may
-        # already contain a partial upload.  Silent retry would reuse that
-        # unverified directory, so require explicit operator cleanup/recovery.
-        raise UnknownRemoteSubmission(
-            '上次提交停在远端目录准备阶段；调度器尚未确认接收，但远端可能有半成品。'
-            '请人工核对并清理后再显式恢复。',
-            recovery_status='preparing')
-
-    recovery_job_id = str(recovery.get('scheduler_job_id') or '')
-    current_job_id = str((manifest or {}).get('scheduler_job_id') or '')
-    attempts = (manifest or {}).get('attempts') or []
-    matching_attempt = next((
-        attempt for attempt in reversed(attempts)
-        if isinstance(attempt, dict)
-        and str(attempt.get('job_id') or '') == recovery_job_id
-    ), None)
-    recorded = matching_attempt is not None
-    recovered_incar_sha256 = _valid_sha256(recovery.get('incar_sha256'))
-    authority = (manifest or {}).get('execution_authority') or {}
-    authority_matches = (
-        not recovered_incar_sha256
-        or (isinstance(authority, dict)
-            and str(authority.get('scheduler_job_id') or '') == recovery_job_id
-            and _valid_sha256(authority.get('current_incar_sha256'))
-            == recovered_incar_sha256)
-    )
-    recovered_neb_hashes = recovery.get('neb_image_poscar_sha256') or {}
-    manifest_neb_hashes = (
-        ((manifest or {}).get('inputs') or {}).get(
-            'image_poscar_sha256') or {})
-    neb_authority_matches = (
-        not recovered_neb_hashes
-        or (recovered_neb_hashes == manifest_neb_hashes
-            and isinstance(authority, dict)
-            and authority.get('neb_image_poscar_sha256')
-            == recovered_neb_hashes
-            and (matching_attempt or {}).get('neb_image_poscar_sha256')
-            == recovered_neb_hashes)
-    )
-    if (recovery.get('status') == 'remote_accepted' and recovery_job_id
-            and current_job_id == recovery_job_id and recorded
-            and authority_matches and neb_authority_matches):
-        # Crash/cleanup failure after the manifest replacement: the canonical
-        # manifest already carries the exact remote identity, so cleanup and
-        # replay are safe without another scheduler call.
-        try:
-            _clear_submission_recovery(job_dir)
-        except OSError:
-            # A stale journal is safe once the same remote identity is durable
-            # in job.yaml; keep returning the authoritative current state.
-            pass
-        replay = dict(manifest)
-        replay['_submission_replayed'] = True
-        return replay
-
-    raise UnknownRemoteSubmission(
-        '上次提交的远端结果尚未安全写入本地；已禁止自动重试，请人工核对调度器。',
-        recovery_status=str(recovery.get('status') or 'unknown_remote_submission'),
-        scheduler_job_id=recovery_job_id)
-
-
-def _serialized_job_argument(position: int, action: str, *, create_dir=False):
-    def decorate(function):
-        @functools.wraps(function)
-        def wrapped(*args, **kwargs):
-            job_dir = kwargs.get('job_dir')
-            if job_dir is None and len(args) > position:
-                job_dir = args[position]
-            if job_dir is None:
-                raise TypeError('缺少 job_dir')
-            with job_operation(job_dir, action, create_dir=create_dir):
-                return function(*args, **kwargs)
-        return wrapped
-    return decorate
-
-
-def _job_engine(m: dict | None) -> str:
-    """Return the manifest engine; old manifests remain VASP-compatible.
-
-    ``inputs.engine`` was introduced by quick submit.  Older generated VASP
-    jobs do not carry it, so an absent/blank value intentionally means VASP.
-    A present but unsupported value is *not* coerced to VASP.
-    """
-    inputs = (m or {}).get('inputs') or {}
-    if not isinstance(inputs, dict):
-        return 'vasp'
-    return str(inputs.get('engine') or 'vasp').strip().lower() or 'vasp'
-
-
-_PROFILE_BINDING_FIELDS = (
-    'name', 'hostname', 'port', 'username', 'scheduler', 'scheduler_bin',
-    'remote_root', 'use_jump', 'jump_host', 'jump_port', 'jump_user',
-)
-
-
-def _normalise_binding_value(field: str, value):
-    if field in {'port', 'jump_port'}:
-        try:
-            return int(value or 22)
-        except (TypeError, ValueError):
-            return 22
-    if field == 'use_jump':
-        return bool(value)
-    text = str(value or '').strip()
-    if field in {'hostname', 'jump_host', 'scheduler'}:
-        return text.lower()
-    if field == 'remote_root' and text:
-        return posixpath.normpath(text)
-    return text
-
-
-def profile_binding(profile) -> dict:
-    """Return the immutable remote endpoint identity stored with every job.
-
-    A display name alone is not an endpoint identity: users may edit a saved
-    profile in-place and keep the same name.  The digest deliberately excludes
-    resource choices (queue/nodes/walltime) but includes every field that can
-    redirect a remote action to a different account, scheduler, jump host or
-    directory namespace.
-    """
-    endpoint = {
-        field: _normalise_binding_value(field, getattr(profile, field, None))
-        for field in _PROFILE_BINDING_FIELDS
-    }
-    encoded = json.dumps(endpoint, ensure_ascii=False, sort_keys=True,
-                         separators=(',', ':')).encode('utf-8')
-    return {
-        'schema': 1,
-        'fingerprint': hashlib.sha256(encoded).hexdigest(),
-        'endpoint': endpoint,
-    }
-
-
-def assert_profile_binding(profile, job_dir: str, action: str,
-                           manifest: dict | None = None, *,
-                           allow_legacy_read: bool = False) -> dict:
-    """Fail closed when a remote action targets a job owned by another server.
-
-    Scheduler job ids and remote paths are only meaningful inside the cluster
-    recorded in ``job.yaml``.  Letting the UI-selected profile override that
-    identity could download unrelated files, mutate a foreign work directory,
-    or even cancel an unrelated same-numbered job on another scheduler.
-    """
-    m = manifest if manifest is not None else manifest_mod.load_manifest(job_dir)
-    if m is None:
-        raise ValueError(f'{action}失败：作业目录缺可读 job.yaml')
-    expected = str(getattr(profile, 'name', '') or '').strip()
-    actual = str(m.get('cluster') or '').strip()
-    if not actual:
-        raise ValueError(f'{action}失败：作业尚未绑定服务器，不能使用「{expected}」执行远程操作')
-    if not expected or actual != expected:
-        raise ValueError(
-            f'{action}失败：作业属于服务器「{actual}」，当前选择的是「{expected}」；'
-            '为防止操作错误服务器，已阻止本次操作')
-    stored = m.get('cluster_binding')
-    stored_fingerprint = (str(stored.get('fingerprint') or '').strip()
-                          if isinstance(stored, dict) else '')
-    if not stored_fingerprint:
-        if allow_legacy_read and stored is None:
-            return m
-        raise ValueError(
-            f'{action}失败：旧作业缺服务器端点绑定，不能仅凭同名 profile 执行远程操作；'
-            '请先通过显式认领/重新绑定流程核验服务器后再操作')
-    current = profile_binding(profile)
-    if stored_fingerprint != current['fingerprint']:
-        raise ValueError(
-            f'{action}失败：服务器「{expected}」的连接端点已与作业提交时不同'
-            '（主机/端口/用户/调度器/跳板机/远程根目录之一已改变）；'
-            '为防止误操作同名的另一台服务器，已阻止本次操作')
-    return m
-
-
-def _environment_identity(value: dict) -> tuple[str, str, str, str]:
-    evidence = value.get('evidence') or {}
-    return (
-        str(value.get('engine') or '').strip().lower(),
-        str(value.get('vasp_version') or '').strip(),
-        str(value.get('build_identity') or '').strip(),
-        str(evidence.get('sha256') or '').strip().lower(),
-    )
-
-
-def _planned_execution_environment(profile) -> dict | None:
-    """Validate the profile's separate scientific build attestation.
-
-    Endpoint identity remains in ``cluster_binding`` and is deliberately not
-    folded into the scientific build identity.
-    """
-    return from_cluster_profile(profile)
-
-
-def _execution_environment_issues(profile, manifest: dict | None) -> list[str]:
-    if _job_engine(manifest) != 'vasp':
-        return []
-    try:
-        planned = _planned_execution_environment(profile)
-    except ValueError as exc:
-        return [f'集群 VASP 版本/编译环境证据不完整：{exc}']
-    inputs = (manifest or {}).get('inputs') or {}
-    current = inputs.get('execution_environment') if isinstance(inputs, dict) else None
-    if current is None:
-        return []
-    try:
-        authoritative = validate_execution_environment(current)
-    except ValueError as exc:
-        return [f'job.yaml 的 VASP 执行环境证据无效：{exc}']
-    if planned is None:
-        return [
-            'job.yaml 已绑定 VASP 版本/编译身份，但当前集群 profile 没有可核验的'
-            '对应环境证据；为防止方法漂移，已拒绝提交']
-    if _environment_identity(authoritative) != _environment_identity(planned):
-        return [
-            'job.yaml 已绑定的 VASP 版本/编译身份与当前集群 profile 证据冲突；'
-            '为防止方法漂移，已拒绝提交']
-    return []
-
-
-def _bind_execution_environment_locked(job_dir: str, profile,
-                                       manifest: dict | None = None) -> dict:
-    """Bind trusted profile evidence while the caller owns the job lock."""
-    item = manifest if manifest is not None else manifest_mod.load_manifest(job_dir)
-    if item is None:
-        raise ValueError('作业目录缺可读 job.yaml，无法绑定执行环境')
-    if _job_engine(item) != 'vasp':
-        return item
-    issues = _execution_environment_issues(profile, item)
-    if issues:
-        raise ValueError('；'.join(issues))
-    planned = _planned_execution_environment(profile)
-    if planned is None:
-        return item
-    inputs = item.setdefault('inputs', {})
-    current = inputs.get('execution_environment')
-    if current is not None:
-        # Validation and equality were checked above.  Preserve the original
-        # authoritative record byte-for-byte on an idempotent replay.
-        return item
-    inputs['execution_environment'] = planned
-    manifest_mod.save_manifest(job_dir, item)
-    return item
-
-
-def bind_execution_environment(job_dir: str, profile) -> dict:
-    """Atomically bind a profile's VASP build evidence before reuse advice.
-
-    This public entry point owns the per-job lock.  ``submit_job`` already owns
-    that lock and therefore calls the private ``*_locked`` helper instead.
-    Rebinding the same identity is idempotent; conflicting authority fails
-    closed without changing ``job.yaml``.
-    """
-    with job_operation(job_dir, '绑定 VASP 执行环境'):
-        return _bind_execution_environment_locked(job_dir, profile)
-
-
-def current_attempt_token(m: dict | None) -> str:
-    """Return a stable token for the manifest's current scheduler attempt.
-
-    New attempts persist the token.  Legacy and continuation attempts derive
-    the same value deterministically, allowing final fetch evidence to bind to
-    one scheduler job without rewriting old audit history.
-    """
-    m = m or {}
-    job_id = str(m.get('scheduler_job_id') or '')
-    attempts = list(m.get('attempts') or [])
-    attempt = next((item for item in reversed(attempts)
-                    if isinstance(item, dict)
-                    and str(item.get('job_id') or '') == job_id), {})
-    persisted = str((attempt or {}).get('attempt_token') or '').strip()
-    if persisted:
-        return persisted
-    binding = m.get('cluster_binding') or {}
-    payload = {
-        'job_id': job_id,
-        'remote_dir': str(m.get('remote_dir') or ''),
-        'cluster': str(m.get('cluster') or ''),
-        'cluster_fingerprint': (str(binding.get('fingerprint') or '')
-                                if isinstance(binding, dict) else ''),
-        'attempt_n': (attempt or {}).get('n'),
-        'attempt_at': str((attempt or {}).get('at') or ''),
-        'attempt_action': str((attempt or {}).get('action') or
-                              (attempt or {}).get('result') or ''),
-    }
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                         separators=(',', ':')).encode('utf-8')
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _engine_command_template(profile, engine: str) -> str:
-    """Select one engine's configured command without unsafe cross-fallback.
-
-    ``vasp_cmd`` remains the fallback for VASP only.  Non-VASP engines must
-    have their own entry in ``engine_commands`` and can therefore never run a
-    stale ``vasp_std`` line by accident.
-    """
-    raw = getattr(profile, 'engine_commands', {}) or {}
-    commands = {}
-    if isinstance(raw, dict):
-        commands = {str(key).strip().lower(): str(value or '').strip()
-                    for key, value in raw.items()}
-    command = commands.get(engine, '')
-    if engine == 'vasp' and not command:
-        command = str(getattr(profile, 'vasp_cmd', '') or '').strip()
-    return command
-
-
-def _missing_command_message(profile, engine: str) -> str:
-    label = _ENGINE_LABELS.get(engine, engine or '未知引擎')
-    if engine == 'vasp':
-        return (
-            f'集群「{getattr(profile, "name", "")}」未配置 VASP 执行命令；'
-            '请填写 vasp_cmd（旧配置继续兼容）或 engine_commands.vasp。')
-    example = _ENGINE_COMMAND_EXAMPLES.get(engine, '<完整执行命令>')
-    return (
-        f'集群「{getattr(profile, "name", "")}」未配置 {label} 执行命令；'
-        f'请在 engine_commands.{engine} 中填写，例如「{example}」。'
-        '为防止误算，系统不会用 VASP 命令代替。')
-
-
-def _declared_input_files(job_dir: str, m: dict | None) -> tuple[list[str], list[str]]:
-    """Resolve and validate the files uploaded for one manifest.
-
-    VASP consumes the shared task/INCAR-aware scientific closure; NEB image
-    paths are the only supported nested names.  Other engines consume their
-    explicit ``inputs.files`` closure.  Escapes, links and reserved journal
-    files are rejected before any SSH operation.
-    """
-    engine = _job_engine(m)
-    if m is None:
-        # Preserve the established diagnostics for a directory with no
-        # manifest; preflight will separately report the missing job.yaml.
-        return [], ['作业目录缺 INCAR/POSCAR/KPOINTS/POTCAR(先在生成页产出四件套)']
-    closure = resolve_input_closure(job_dir, m)
-    names = list(closure.get('requirements') or {})
-    reasons = closure.get('requirements') or {}
-    errs: list[str] = []
-    for name in closure.get('missing') or []:
-        reason = str(reasons.get(name) or '清单声明/闭包校验')
-        if str(name).startswith(('invalid input declaration:',
-                                 'invalid required input:')):
-            errs.append(f'作业清单输入文件名非法：{name}')
-            continue
-        if engine == 'vasp':
-            errs.append(f'作业目录缺或无法安全读取 {name}（{reason} 的必需输入）')
-        else:
-            errs.append(
-                f'{_ENGINE_LABELS.get(engine, engine)} 输入闭包不完整：{name}（{reason}）')
-    names = [name for name in names if name in (closure.get('files') or {})]
-    if not names and not errs:
-        errs.append('作业清单没有可上传的输入文件')
-    return names, errs
-
-
-def _local_vasp_icharg(job_dir: str) -> int | None:
-    """读取本地 INCAR 的 ICHARG；提交/续算文件契约只以实际输入为准。"""
-    try:
-        from vcstudio.generate.incar_builder import parse_incar
-        with open(os.path.join(job_dir, 'INCAR'), 'r', encoding='utf-8',
-                  errors='replace') as handle:
-            value = parse_incar(handle.read()).get('ICHARG')
-        return int(value) if not isinstance(value, bool) else None
-    except (OSError, TypeError, ValueError):
-        return None
-
-
-def _primary_input(engine: str, names: list[str]) -> str:
-    """Choose the main file used by ``{input}``/``{stem}`` placeholders."""
-    try:
-        return get_run_contract(engine).primary_input(names)
-    except ValueError:
-        return names[0] if names else ''
-
-
-def _engine_task(m: dict | None, job_dir: str | None = None) -> str | None:
-    """Resolve a non-VASP task from manifest evidence, then its local input."""
-    m = m or {}
-    inputs = m.get('inputs') or {}
-    if not isinstance(inputs, dict):
-        inputs = {}
-    raw = (inputs.get('gaussian_task') or inputs.get('task')
-           or (m.get('task_type') if m.get('task_type') != 'quick' else None))
-    if raw:
-        return str(raw).strip().lower()
-    if job_dir:
-        try:
-            from vcstudio.engines import get_backend
-            return get_backend(_job_engine(m)).infer_task(job_dir)
-        except (OSError, TypeError, ValueError):
-            return None
-    return None
-
-
-def _non_vasp_input_contract_issues(engine: str, job_dir: str, names: list[str]) -> list[str]:
-    """Run the engine checker before any SSH action."""
-    try:
-        from vcstudio.engines import get_backend
-        contract = get_run_contract(engine)
-        primary = contract.primary_input(names)
-        issues = []
-        if not primary or not primary.lower().endswith(contract.input_suffixes):
-            issues.append(
-                f'{_ENGINE_LABELS.get(engine, engine)} 清单没有受支持的主输入'
-                f'({"/".join(contract.input_suffixes)})。')
-        issues.extend(str(item) for item in get_backend(engine).check_inputs(job_dir))
-        return issues
-    except (OSError, TypeError, ValueError) as exc:
-        return [f'{_ENGINE_LABELS.get(engine, engine)} 输入检查失败：{exc}']
-
-
-def _render_engine_command(profile, engine: str, names: list[str],
-                           job_name: str) -> str:
-    """Render the small, documented placeholder set in an engine command.
-
-    Unknown braces (including shell ``${VAR}``) are deliberately untouched.
-    Filenames are shell-quoted before insertion.
-    """
-    command = _engine_command_template(profile, engine)
-    if not command:
-        return ''
-    primary = _primary_input(engine, names)
-    if ('{input}' in command or '{stem}' in command) and not primary:
-        raise ValueError(
-            f'{_ENGINE_LABELS.get(engine, engine)} 执行命令使用了 '
-            '{input}/{stem}，但 job.yaml 没有可用的 inputs.files。')
-    try:
-        ppn = int(getattr(profile, 'ppn', 0) or 0)
-    except (TypeError, ValueError):
-        ppn = 0
-    try:
-        nodes = int(getattr(profile, 'nodes', 1) or 1)
-    except (TypeError, ValueError):
-        nodes = 1
-    values = {
-        'engine': engine,
-        'input': shlex.quote(primary) if primary else '',
-        'stem': shlex.quote(os.path.splitext(primary)[0]) if primary else '',
-        'job_name': shlex.quote(job_name),
-        'nodes': str(nodes),
-        # 未配置核数时先保留 token；preflight/build_script_text 只在
-        # 命令真正被脚本使用时报错。这样不会误伤自带运行行的旧 VASP 模板。
-        'ppn': str(ppn) if ppn > 0 else '{ppn}',
-        'cores': str(nodes * ppn) if ppn > 0 else '{cores}',
-    }
-    out = command
-    for key, value in values.items():
-        out = out.replace('{' + key + '}', value)
-    return out
-
-
-# ── NEB 多 image 作业辅助(一目录多 image 子目录,根共享 INCAR/POTCAR/KPOINTS) ──────
-def _is_neb(m: dict | None) -> bool:
-    """manifest task_type=='neb' → 走 NEB 专用上传/刷新/取证路径。"""
-    return bool(m) and str(m.get('task_type') or '') == 'neb'
-
-
-def _neb_n_images(m: dict | None) -> int | None:
-    """中间 image 数:优先 manifest inputs.n_images。"""
-    if not m:
-        return None
-    n = (m.get('inputs') or {}).get('n_images')
-    try:
-        return int(n)
-    except (TypeError, ValueError):
-        return None
-
-
-def _neb_local_frames(job_dir: str) -> list:
-    """本地 image 子目录名(纯数字升序):00,01,...,N+1。"""
-    try:
-        names = [d for d in os.listdir(job_dir)
-                 if os.path.isdir(os.path.join(job_dir, d)) and _NEB_FRAME_RE.match(d)]
-    except OSError:
-        return []
-    return sorted(names, key=lambda s: int(s))
-
-
-def _neb_expected_frames(m: dict | None) -> list[str]:
-    """Return the one canonical ``00..N+1`` frame set declared by the manifest."""
-    n_images = _neb_n_images(m)
-    if n_images is None or n_images < 1 or n_images > 998:
-        return []
-    return [f'{index:02d}' for index in range(n_images + 2)]
-
-
-def _read_incar_images(job_dir: str) -> int | None:
-    """本地根 INCAR 的 IMAGES 值(缺/读不到 → None)。"""
-    try:
-        from vcstudio.generate.incar_builder import parse_incar
-        with open(os.path.join(job_dir, 'INCAR'), 'r', encoding='utf-8', errors='replace') as f:
-            v = parse_incar(f.read()).get('IMAGES')
-        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-    except (OSError, ValueError, TypeError):
-        return None
-
-
-def _neb_input_check(job_dir: str, m: dict) -> list:
-    """NEB 提交前输入检查:根共享文件 + 各 image 子目录 POSCAR + IMAGES 与目录数一致性。"""
-    errs = []
-    for f in _NEB_ROOT_FILES:
-        if not os.path.isfile(os.path.join(job_dir, f)):
-            errs.append(f'NEB 作业根目录缺 {f}(先在生成页产出 NEB 目录树)')
-    frames = _neb_local_frames(job_dir)
-    expected_frames = _neb_expected_frames(m)
-    if len(frames) < 3:
-        errs.append(f'NEB 作业 image 子目录不足(找到 {len(frames)} 个,至少需 00/01/02)')
-    for fr in frames:
-        if not os.path.isfile(os.path.join(job_dir, fr, 'POSCAR')):
-            errs.append(f'NEB image 子目录 {fr} 缺 POSCAR')
-    n = _neb_n_images(m)
-    if not expected_frames:
-        errs.append('NEB manifest n_images 必须是 1..998 的整数')
-    elif frames != expected_frames:
-        errs.append(
-            f'NEB image 子目录必须严格为 00..{expected_frames[-1]}'
-            f'（manifest n_images={n}），当前为 {", ".join(frames) or "空"}')
-    recorded = (m.get('inputs') or {}).get('image_poscar_sha256')
-    if not isinstance(recorded, dict):
-        errs.append('NEB 清单缺 image_poscar_sha256；请重新生成目录树后再提交')
-    elif set(recorded) != set(frames):
-        errs.append(
-            'NEB 清单的 image POSCAR 摘要集合与数字 image 目录不一致；'
-            '请重新生成目录树')
-    else:
-        for frame in frames:
-            expected = str(recorded.get(frame) or '').strip().lower()
-            if re.fullmatch(r'[0-9a-f]{64}', expected) is None:
-                errs.append(f'NEB image {frame}/POSCAR 的清单 SHA256 无效')
-                continue
-            try:
-                actual = manifest_mod.sha256_file(
-                    os.path.join(job_dir, frame, 'POSCAR')).lower()
-            except OSError as exc:
-                errs.append(f'NEB image {frame}/POSCAR 无法核对摘要：{exc}')
-                continue
-            if actual != expected:
-                errs.append(
-                    f'NEB image {frame}/POSCAR 在生成后已变化；'
-                    '拒绝提交不再匹配清单的反应路径')
-    return errs
-
-
-def _freeze_neb_image_authority(job_dir: str, m: dict) -> dict[str, str]:
-    """Re-open and freeze the exact canonical local NEB image set."""
-    errors = _neb_input_check(job_dir, m)
-    if errors:
-        raise ValueError('；'.join(errors))
-    recorded = (m.get('inputs') or {}).get('image_poscar_sha256') or {}
-    return {
-        frame: str(recorded[frame]).strip().lower()
-        for frame in _neb_expected_frames(m)
-    }
-
-
-def _assert_neb_image_authority(job_dir: str,
-                                authority: dict[str, str]) -> None:
-    """Ensure no image was added, removed, or changed while upload was running."""
-    frames = _neb_local_frames(job_dir)
-    if frames != list(authority):
-        raise ValueError(
-            'NEB image 集合在提交准备期间发生变化；已在联系调度器前停止')
-    for frame, expected in authority.items():
-        actual = manifest_mod.sha256_file(
-            os.path.join(job_dir, frame, 'POSCAR')).lower()
-        if actual != expected:
-            raise ValueError(
-                f'NEB image {frame}/POSCAR 在上传期间发生变化；'
-                '已在联系调度器前停止')
 
 
 def _upload_neb_tree(client, sftp, job_dir: str, remote_dir: str,
@@ -1382,6 +164,10 @@ def _remote_neb_frame_set_guard(frames) -> str:
         f'[ "$vcs_frames" = {shlex.quote(expected)} ]')
 
 
+class _RemoteCommandFailed(RuntimeError):
+    """The SSH channel delivered an explicit nonzero process exit status."""
+
+
 def run_cmd(client, cmd: str, timeout: int = 30, check: bool = False):
     """exec_command 薄封装 → (stdout_text, stderr_text)。
 
@@ -1392,8 +178,11 @@ def run_cmd(client, cmd: str, timeout: int = 30, check: bool = False):
     e = err.read().decode('utf-8', errors='replace')
     if check:
         status = out.channel.recv_exit_status()
+        # Paramiko 在通道关闭而没有收到退出状态时返回 -1，不能据此断言取消失败。
+        if type(status) is not int or status < 0:
+            raise RuntimeError('远程命令未收到退出状态')
         if status != 0:
-            raise RuntimeError(f'远程命令失败(退出码 {status}):{cmd};{e.strip()[:200]}')
+            raise _RemoteCommandFailed(f'远程命令失败(退出码 {status}):{cmd};{e.strip()[:200]}')
     return o, e
 
 
@@ -1691,6 +480,13 @@ def build_script_text(profile, job_dir: str) -> str:
         mode, dialect, spec, template_text)
 
 
+def _require_writable_history(manifest: dict) -> None:
+    """在修改远端之前，确保本地能追加本次操作和状态变更。"""
+    for field in ('attempts', 'state_history'):
+        if field in manifest and not isinstance(manifest[field], list):
+            raise ValueError(f'job.yaml 的 {field} 必须是列表，无法记录本次操作')
+
+
 # ── 提交 ───────────────────────────────────────────────────────────────────
 @_serialized_job_argument(3, '提交')
 def submit_job(client, sftp, profile, job_dir: str, *,
@@ -1716,11 +512,13 @@ def submit_job(client, sftp, profile, job_dir: str, *,
     replay = _reconcile_submission_recovery(
         job_dir, authoritative, operation_key)
     if replay is not None:
+        assert_profile_binding(profile, job_dir, '重放提交', manifest=replay)
         return replay
 
     errs = preflight(profile, job_dir)
     if errs:
         raise ValueError('；'.join(errs))
+    _require_writable_history(authoritative)
     m = _bind_execution_environment_locked(job_dir, profile, authoritative)
     spec = _spec_for(profile, job_dir, m)
     dialect = get_dialect(profile.scheduler)
@@ -1788,18 +586,20 @@ def submit_job(client, sftp, profile, job_dir: str, *,
                 f'{_ENGINE_LABELS.get(engine, engine)} {len(input_files)} 输入 + {SCRIPT_NAME}')
         with sftp.file(posixpath.join(spec.remote_dir, SCRIPT_NAME), 'w') as f:
             f.write(script_text.replace('\r\n', '\n'))
-    except Exception:
-        # Preserve the fsynced ``preparing`` record.  Although qsub is not yet
-        # reachable, the remote leaf may contain a partial upload and must not
-        # be silently reused by a retry.
+        m['cluster'] = profile.name
+        m['cluster_binding'] = profile_binding(profile)
+        m['remote_dir'] = spec.remote_dir
+        manifest_mod.set_state(m, 'UPLOADED', note=upload_note)
+        recovery['status'] = 'submitting'
+        _write_submission_recovery(job_dir, recovery)
+    except ValueError:
+        # Preserve the specific local NEB input validation error.
         raise
-    m['cluster'] = profile.name
-    m['cluster_binding'] = profile_binding(profile)
-    m['remote_dir'] = spec.remote_dir
-    manifest_mod.set_state(m, 'UPLOADED', note=upload_note)
+    except Exception as exc:  # noqa: BLE001 - a partial upload requires operator cleanup
+        raise UnknownRemoteSubmission(
+            f'远端目录准备中断（{exc}），尚未提交调度器；请人工核对并清理远端目录。',
+            recovery_status='preparing') from exc
 
-    recovery['status'] = 'submitting'
-    _write_submission_recovery(job_dir, recovery)
     try:
         submit_command = dialect.submit_cmd(
             posixpath.join(spec.remote_dir, SCRIPT_NAME),
@@ -1869,6 +669,7 @@ def submit_job(client, sftp, profile, job_dir: str, *,
             'n': len(m['attempts']) + 1,
             'at': time.strftime('%Y-%m-%dT%H:%M:%S'),
             'job_id': job_id,
+            'operation_transaction_id': recovery['transaction_id'],
             'cluster': profile.name,
             'queue': spec.queue or None,
             'script_mode': getattr(profile, 'script_mode', 'auto'),
@@ -1914,7 +715,8 @@ def submit_job(client, sftp, profile, job_dir: str, *,
 @_serialized_job_argument(2, '取消作业')
 def cancel_job(client, profile, job_dir: str, *,
                idempotency_key: str | None = None,
-               expected_job_id: str | None = None) -> dict:
+               expected_job_id: str | None = None,
+               expected_attempt_id: str | None = None) -> dict:
     """Cancel one scheduler generation under a durable at-most-once contract.
 
     The operation journal is fsynced before qdel/scancel.  A known non-zero
@@ -1928,21 +730,30 @@ def cancel_job(client, profile, job_dir: str, *,
     assert_profile_binding(profile, job_dir, '取消作业', manifest=m)
     job_id = str(m.get('scheduler_job_id') or '')
     expected = str(expected_job_id or '').strip()
-    if expected and job_id != expected:
+    attempt_id = public_attempt_id(m)
+    if ((expected and job_id != expected)
+            or (expected_attempt_id is not None
+                and (not expected_attempt_id or attempt_id != expected_attempt_id))):
         raise RuntimeError('取消前作业代次已变化，请刷新目标列表后重新确认')
     replay = _reconcile_job_action(job_dir, m, 'cancel', operation_key)
     if replay is not None:
         return replay
     if not job_id:
         raise ValueError('缺 scheduler_job_id,无法取消')
+    _require_writable_history(m)
+    if not valid_scheduler_job_id(job_id) or not attempt_id:
+        raise ValueError('当前作业代次无效，无法取消')
+    if m.get('state') not in ('SUBMITTED', 'QUEUED', 'RUNNING'):
+        raise ValueError('只能取消已提交、排队或运行中的活动作业，请刷新后重新确认')
     dialect = get_dialect(profile.scheduler)
-    record = _start_job_action(job_dir, 'cancel', operation_key, job_id)
+    record = _start_job_action(job_dir, 'cancel', operation_key, job_id,
+                               target_attempt_id=attempt_id)
     try:
         run_cmd(
             client,
             dialect.cancel_cmd(job_id, getattr(profile, 'scheduler_bin', '')),
             check=True)
-    except RuntimeError as exc:
+    except _RemoteCommandFailed as exc:
         # run_cmd(check=True) has received a complete non-zero scheduler result,
         # so no cancellation was accepted.  Persist that terminal result so a
         # restarted client with the same operation id does not issue it again.
@@ -1958,8 +769,9 @@ def cancel_job(client, profile, job_dir: str, *,
         raise
     except Exception as exc:  # noqa: BLE001 - acceptance may be unknowable
         _mark_job_action_unknown(job_dir, record, str(exc))
+        detail = f'（{exc}）' if isinstance(exc, RuntimeError) else ''
         raise UnknownRemoteJobOperation(
-            '取消命令返回前连接中断，调度器是否受理未知；'
+            f'取消命令未收到完整回执{detail}，调度器是否受理未知；'
             '已禁止自动重试，请人工核对。',
             action='cancel', recovery_status=record.get('status') or 'prepared',
             scheduler_job_id=job_id) from exc
@@ -1979,6 +791,7 @@ def cancel_job(client, profile, job_dir: str, *,
         'result': 'cancelled',
         'action': 'cancel',
         'target_job_id': job_id,
+        'target_attempt_id': attempt_id,
         'operation_transaction_id': record['transaction_id'],
     }
     if operation_key:
@@ -3199,9 +2012,23 @@ def _contcar_min_distance(text: str):
         return None
 
 
+def _continue_rounds(results: dict) -> int:
+    """预筛与锁内复查使用相同的轮次证据，人工确认只能放宽上限。"""
+    raw = results.get('continue_rounds', 0)
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        raise ValueError('续算轮次必须是非负整数')
+    rounds = int(raw)
+    if rounds < 0:
+        raise ValueError('续算轮次必须是非负整数')
+    return rounds
+
+
 def _require_continue_terminal_state(manifest: dict, action: str) -> None:
     state = str(manifest.get('state') or '')
     if state in CONTINUE_TERMINAL_STATES:
+        _require_writable_history(manifest)
+        if 'results' in manifest and not isinstance(manifest['results'], dict):
+            raise ValueError('job.yaml 的 results 必须是字典，无法记录续算结果')
         return
     if state in {'UPLOADED', 'SUBMITTED', 'QUEUED', 'RUNNING'}:
         raise ValueError(
@@ -3228,11 +2055,6 @@ def _require_source_scheduler_job_id(manifest: dict, action: str) -> str:
             f'缺少可核验的源 scheduler_job_id，不能{action}；'
             '请先刷新或认领旧调度器作业，避免与未知在途代次并发')
     return job_id
-
-
-def _valid_sha256(value) -> str:
-    digest = str(value or '').strip().lower()
-    return digest if re.fullmatch(r'[0-9a-f]{64}', digest) else ''
 
 
 def _current_incar_authority(manifest: dict, source_job_id: str) -> str:
@@ -3523,11 +2345,11 @@ def continue_from_contcar(client, profile, job_dir: str,
     # 覆盖成孤儿。restartable 诊断是上一轮终态留下的,重投后必须消费掉(见函数尾)。
     _require_continue_terminal_state(m, '续算')
     diag = (m.get('results') or {}).get('diagnosis') or {}
-    if not diag.get('restartable'):
+    if diag.get('restartable') is not True:
         raise ValueError(
             f"该作业不可自动续算(分类 {diag.get('failure_class', '?')});"
             f'仅 未收敛/墙钟/ZBRENT 等可从 CONTCAR 续算,硬崩/缺输出需人工')
-    rounds = int((m.get('results') or {}).get('continue_rounds', 0))
+    rounds = _continue_rounds(m.get('results') or {})
     if max_rounds is not None and rounds >= max_rounds:
         raise RuntimeError(f'已续算 {rounds} 次达上限 {max_rounds},停机交人工(防死循环)')
     manual_round_override = max_rounds is None and rounds >= CONTINUE_MAX_ROUNDS
@@ -3766,7 +2588,7 @@ def continue_with_incar_changes(client, sftp, profile, job_dir: str,
     if _is_neb(m):
         raise ValueError(
             'NEB 不能使用通用改参/CONTCAR 续算；请使用 NEB 专用 image 级重提流程')
-    rounds = int((m.get('results') or {}).get('continue_rounds', 0))
+    rounds = _continue_rounds(m.get('results') or {})
     source_job_id = _require_source_scheduler_job_id(m, '改参重投')
     authorized_incar_sha256 = _current_incar_authority(m, source_job_id)
     manual_round_override = max_rounds is None and rounds >= CONTINUE_MAX_ROUNDS

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
@@ -205,16 +206,36 @@ def test_pdf_list_markers_are_bullets_and_incrementing_numbers(tmp_path):
         ],
     }
     output = report_documents.generate_pdf(model, tmp_path / "lists.pdf")
-    lines = [
-        line.strip()
-        for page in PdfReader(str(output)).pages
-        for line in (page.extract_text() or "").splitlines()
-        if line.strip()
-    ]
+    text = "\n".join(page.extract_text() or "" for page in PdfReader(str(output)).pages)
+    # 不同 PDF 阅读器可能把标号与正文放在同一行或分行。仍逐项核对标号和顺序。
+    assert "\x7f" not in text
+    assert re.search(
+        r"•\s*Bullet alpha\s+•\s*Bullet beta\s+1\s*Step alpha\s+2\s*Step beta\b",
+        text,
+    ), repr(text)
 
-    bullet_alpha = lines.index("Bullet alpha")
-    step_alpha = lines.index("Step alpha")
-    step_beta = lines.index("Step beta")
-    assert lines[bullet_alpha - 1] != "1"
-    assert lines[step_alpha - 1] == "1"
-    assert lines[step_beta - 1] == "2"
+
+def test_scientific_symbols_use_an_embedded_unicode_font_even_without_system_cjk(tmp_path, monkeypatch):
+    from reportlab.pdfbase import pdfmetrics
+
+    monkeypatch.setenv("WINDIR", str(tmp_path))
+    symbols = "ΔE−ΔG≤0.5→Li₂S₈⇌αβγ"
+    model = {
+        "title": "Catalysis 计算",
+        "sections": [{"title": "核验", "blocks": [{"type": "paragraph", "text": symbols}]}],
+    }
+    pdf = report_documents.generate_pdf(model, tmp_path / "terms.pdf")
+    text = "".join(PdfReader(str(pdf)).pages[0].extract_text().split())
+    assert symbols in text and '核验' in text and '计算' in text
+    for font, run in report_documents._pdf_font_runs(symbols):
+        if not run.isascii():
+            glyphs = pdfmetrics.getFont(font).face.charToGlyph
+            assert all(glyphs.get(ord(c)) for c in run)
+
+
+def test_report_fonts_follow_the_frozen_web_asset_location(monkeypatch, tmp_path):
+    import sys
+
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    monkeypatch.setattr(sys, '_MEIPASS', str(tmp_path), raising=False)
+    assert report_documents._packaged_fonts() == tmp_path / 'vcstudio_assets' / 'fonts'

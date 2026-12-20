@@ -20,8 +20,11 @@
 
   const State = {
     rows: [],            // list_jobs 返回的行
+    projectLabels: new Map(), // 来自完整台账和工作区，不随筛选结果变化
+    scopeProjectId: null, // null 为全部作业；项目页尚未确定身份时为空字符串，不回退到全部。
     stale: [],           // 失效条目目录
-    ledgerStatus: 'loading', // loading | ready | stale | unavailable
+    ledgerStatus: 'loading', // loading | ready | degraded | stale | unavailable
+    ledgerExcluded: 0,
     ledgerError: '',
     lastLoadedAt: '',
     profiles: {},        // name -> profile dict
@@ -50,7 +53,49 @@
   // 目录 → 末段名(本地日志用,兼容 \ 与 /)
   function base(p) { return String(p).replace(/[\\/]+$/, '').split(/[\\/]/).pop(); }
   function currentProfile() { const s = $('#jobs-profile'); return s ? s.value : ''; }
-  function selectedDirs() { return Array.from(State.selected); }
+  function ledgerIsCurrent() {
+    return State.ledgerStatus === 'ready' || State.ledgerStatus === 'degraded';
+  }
+
+  function requireCurrentLedger() {
+    if (ledgerIsCurrent()) return true;
+    VCS.toast(tr('jobs.ledger.refresh_required', {},
+      '请先刷新作业台账，再核对所选作业。', 'Refresh the ledger and review the selected jobs first.'), 'fail');
+    return false;
+  }
+
+  function projectRow(row, id = State.scopeProjectId) {
+    if (!row || id === null) return row;
+    if (!id) return null;
+    if (String(row.project_id || '').trim() === id) return row;
+    const member = Array.isArray(row.memberships) &&
+      row.memberships.find(item => item && item.project_id === id);
+    if (!member) return null;
+    return { ...row, project_id: id, project: member.project, role: member.role };
+  }
+
+  function scopedRows() {
+    return State.scopeProjectId === null ? State.rows : State.rows.map(row => projectRow(row)).filter(Boolean);
+  }
+
+  function selectedDirs() {
+    if (State.scopeProjectId === null) return Array.from(State.selected);
+    const allowed = new Set(scopedRows().map(row => row.dir));
+    return Array.from(State.selected).filter(dir => allowed.has(dir));
+  }
+
+  function setJobScope(projectId) {
+    if (State.scopeProjectId === projectId) return;
+    State.scopeProjectId = projectId;
+    State.selectionGeneration += 1;
+    const wasSelected = State.selected.size > 0;
+    if (projectId !== null) {
+      State.selected = new Set(selectedDirs());
+      if (wasSelected && !State.selected.size) publishJobContextCleared();
+    }
+    renderTable();
+    renderStats();
+  }
 
   function stableJobId(row) {
     if (!row) return '';
@@ -93,8 +138,8 @@
         String(receipt.project_id || '') !== stored.projectId ||
         Number(receipt.selection_generation) !== stored.selectionGeneration ||
         State.selectionGeneration !== stored.selectionGeneration) return null;
-    const row = State.rows.find(item => stableJobId(item) === stored.jobId &&
-      String(item.dir || '') === stored.dir) || null;
+    const row = projectRow(State.rows.find(item => stableJobId(item) === stored.jobId &&
+      String(item.dir || '') === stored.dir)) || null;
     if (!row || String(row.project_id || '') !== stored.projectId ||
         !jobBelongsToWorkspaceProject(row)) return null;
     return row;
@@ -106,6 +151,7 @@
   }
 
   function publishJobContext(row) {
+    row = projectRow(row);
     const id = stableJobId(row);
     if (!id) return false;
     const projectId = String(row.project_id || '').trim();
@@ -146,8 +192,7 @@
   function jobBelongsToWorkspaceProject(row) {
     const currentProjectId = currentWorkspaceProjectId();
     if (!currentProjectId) return true;
-    const rowProjectId = String(row && row.project_id || '').trim();
-    return !!rowProjectId && rowProjectId === currentProjectId;
+    return !!projectRow(row, currentProjectId);
   }
 
   function ensureTableScrollRegion() {
@@ -180,12 +225,16 @@
       const cb = tr.querySelector('.jrow-chk');
       if (cb) cb.checked = selected;
     });
+    renderSelectionTray();
   }
 
   // 所有破坏性/远程动作都必须与 job.yaml 绑定的服务器一致。后端还会做同样的
   // 硬校验；这里先给用户可理解的提示，避免输完密码后才发现选错服务器。
   function actionDirs(name, action, mode) {
-    const rows = selectedDirs().map(d => State.rows.find(r => r.dir === d)).filter(Boolean);
+    if (!requireCurrentLedger()) return null;
+    const dirs = selectedDirs();
+    const rows = operationTargetRows(dirs);
+    if (rows.length !== dirs.length) return null;
     if (!rows.length) return [];
     let invalid;
     if (mode === 'new') {
@@ -212,15 +261,41 @@
   }
 
   function operationTargetRows(dirs) {
-    const byDir = new Map(State.rows.map(row => [String(row.dir || ''), row]));
+    const byDir = new Map(scopedRows().map(row => [String(row.dir || ''), row]));
     return Array.from(new Set((dirs || []).map(String))).map(dir => byDir.get(dir)).filter(Boolean);
   }
 
-  function operationTargetText(dirs) {
+  // Confirmation, password entry and host-key verification may span a ledger refresh.
+  // Keep this snapshot local to the request, never in operation history or storage.
+  function captureOperationTargets(dirs, profile = '') {
+    const scope = State.scopeProjectId;
+    const describe = row => JSON.stringify([stableJobId(row), row.project_id, row.state,
+      row.cluster, row.job_id, row.attempt_id]);
+    const reviewed = operationTargetRows(dirs).map(describe);
+    return () => {
+      const current = operationTargetRows(dirs);
+      if (!ledgerIsCurrent() || State.scopeProjectId !== scope ||
+          (profile && currentProfile() !== profile) || reviewed.length !== dirs.length ||
+          current.length !== dirs.length || selectedDirs().length !== dirs.length ||
+          current.some((row, i) => !State.selected.has(row.dir) || describe(row) !== reviewed[i])) {
+        const error = tr('jobs.ledger.changed_during_review', {},
+          '作业、集群或所选范围已变化。请刷新并重新确认。',
+          'The jobs, cluster or selection changed. Refresh and confirm again.');
+        VCS.toast(error, 'warn');
+        throw new Error(error);
+      }
+    };
+  }
+
+  function jobProjectLabel(row) {
+    return State.projectLabels.get(row.project_id) || row.project ||
+      tr('runtime.jobs.group.standalone', {}, '单独作业', 'Standalone jobs');
+  }
+
+  function operationTargetText(dirs, withSchedulerId = false) {
     return operationTargetRows(dirs).map((row, index) => {
-      const name = String(row.name || base(row.dir));
-      const project = String(row.project || tr('runtime.jobs.group.standalone', {},
-        '单独作业', 'Standalone jobs'));
+      const name = String(row.name || base(row.dir)) + (withSchedulerId ? ` [${row.job_id}]` : '');
+      const project = jobProjectLabel(row);
       const state = String(row.state || 'CREATED');
       const cluster = String(row.cluster || tr('runtime.jobs.selection.unbound', {},
         '未绑定集群', 'Unbound'));
@@ -269,17 +344,26 @@
   }
 
   async function performReload(generation) {
-    const [profiles, r] = await Promise.all([
+    const [profileResult, ledgerResult] = await Promise.allSettled([
       VCS.call('list_profiles'), VCS.call('list_jobs'),
     ]);
+    const profiles = profileResult.status === 'fulfilled' ? profileResult.value : null;
+    const r = ledgerResult.status === 'fulfilled' ? ledgerResult.value : null;
     // 后发刷新拥有列表；旧响应不得覆盖新工作区筛选、作业或选择。
     if (generation !== State.reloadGeneration) {
       return { ok: false, stale: true, generation };
     }
     applyProfiles(profiles);
-    const validPayload = r && !r.error && Array.isArray(r.jobs) && Array.isArray(r.stale);
+    const partial = r?.status === 'degraded' && Number.isSafeInteger(r.excluded_count)
+      && r.excluded_count > 0;
+    const validPayload = r && r.ok !== false &&
+      (partial || (!r.error && (!r.status || r.status === 'ready'))) &&
+      Array.isArray(r.jobs) && r.jobs.every(row => typeof row?.dir === 'string' && row.dir) &&
+      Array.isArray(r.stale) && r.stale.every(dir => typeof dir === 'string' && dir) &&
+      new Set([...r.jobs.map(row => row.dir), ...r.stale]).size === r.jobs.length + r.stale.length;
+    invalidateResourceForecast();
     if (validPayload) {
-      invalidateResourceForecast();
+      const previous = new Map(selectedRows().map(row => [row.dir, row]));
       State.rows = r.jobs.map(row => {
         const clean = {};
         const rejected = new Set(['project' + '_path', 'project' + '_uuid']);
@@ -288,34 +372,73 @@
         });
         return clean;
       });
+      // A directory can be reused by a different job or attempt between refreshes.
+      // Do not carry a checked box or a pending reuse choice onto that replacement.
+      const remaining = selectedRows().filter(row => {
+        const old = previous.get(row.dir);
+        return old && stableJobId(old) === stableJobId(row) &&
+          old.attempt_id === row.attempt_id && old.job_id === row.job_id &&
+          old.project_id === row.project_id && old.cluster === row.cluster;
+      });
+      if (remaining.length !== State.selected.size) {
+        State.selected = new Set(remaining.map(row => row.dir));
+        invalidateReuseAdvisory();
+        publishCurrentJobSelection('');
+        VCS.toast(tr('jobs.ledger.selection_changed', {},
+          '部分作业已变化或暂时不可用，已取消勾选。请核对剩余作业。',
+          'Changed or unavailable jobs were deselected. Review the remaining selection.'), 'warn');
+      }
+      // 使用独立项目集合生成标签，避免把任务名称或本机目录当成项目名。
+      const byProject = new Map();
+      for (const row of State.rows) {
+        for (const owner of [row, ...(Array.isArray(row.memberships) ? row.memberships : [])]) {
+          if (owner?.project_id && !byProject.has(owner.project_id)) {
+            byProject.set(owner.project_id, {project_id: owner.project_id, name: owner.project});
+          }
+        }
+      }
+      State.projectLabels = VCS.workspace?.projectLabels?.([
+        ...byProject.values(), ...(VCS.workspace.projects || []),
+      ]) || new Map();
       State.stale = r.stale;
-      State.ledgerStatus = 'ready';
+      State.ledgerStatus = partial ? 'degraded' : 'ready';
+      State.ledgerExcluded = partial ? r.excluded_count : 0;
       State.ledgerError = '';
       State.lastLoadedAt = new Date().toISOString();
     } else {
       // 读取失败时保留最后一次成功台账。把“服务不可用”误渲染成“没有作业”会诱导用户
       // 重复提交，且会让筛选外的选择上下文无声消失。
       State.ledgerStatus = State.lastLoadedAt ? 'stale' : 'unavailable';
+      invalidateReuseAdvisory();
       State.ledgerError = String((r && r.error) || tr(
         'runtime.jobs.ledger.invalid_response', {}, '台账返回格式无效',
         'The job ledger returned an invalid response'));
       VCS.log(tr('runtime.jobs.ledger.read_failed', { error: State.ledgerError },
         '读取台账失败:{error}', 'Failed to read job ledger: {error}'), 'failc');
-      VCS.toast(tr('runtime.jobs.ledger.last_good_retained', {},
+      VCS.toast(State.lastLoadedAt ? tr('runtime.jobs.ledger.last_good_retained', {},
         '台账刷新失败；已保留上次成功读取的作业',
-        'Ledger refresh failed; the last successfully loaded jobs are retained'), 'fail');
+        'Ledger refresh failed; the last successfully loaded jobs are retained')
+        : State.ledgerError, 'fail');
     }
+    setOperationControlsBusy(!!State.activeOperation);
     refreshClusterFilter();
     if (typeof fmClusters === 'function') fmClusters();
     renderTable();
     renderStats();
     renderStale();
-    return { ok: true, stale: false, generation };
+    renderJobTool();
+    return { ok: !!validPayload, stale: false, generation };
   }
 
   async function reload() {
     const generation = ++State.reloadGeneration;
-    const pending = performReload(generation);
+    const controls = [$('#jb-reload'), $('#local-refresh')].filter(Boolean);
+    controls.forEach(control => { control.disabled = true; });
+    const pending = performReload(generation).finally(() => {
+      if (generation === State.reloadGeneration) {
+        controls.forEach(control => { control.disabled = false; });
+      }
+    });
     State.reloadInFlight = { generation, promise: pending };
     let result = await pending;
     // 依赖 reload() 的提交流程应等到实际提交 DOM 的最新刷新，而非继续读旧 State。
@@ -334,6 +457,7 @@
       gas: tr('runtime.jobs.role.gas', {}, '气相参考', 'Gas-phase reference'),
       config: tr('runtime.jobs.role.config', {}, '吸附构型', 'Adsorption configuration'),
       molecule: tr('runtime.jobs.role.molecule', {}, '物种参考态', 'Species reference state'),
+      standalone: tr('runtime.jobs.role.standalone', {}, '独立导入', 'Independent import'),
     };
     return labels[role] || '';
   }
@@ -344,7 +468,7 @@
     const checked = State.selected.has(r.dir);
     const sel = checked ? ' class="sel"' : '';
     const role = roleLabel(r.role);
-    const isQuick = String(r.task || '').startsWith('quick');
+    const isQuick = ledgerIsCurrent() && localJobEligible(r);
     const jobId = stableJobId(r);
     return `<tr data-dir="${VCS.esc(r.dir)}" data-name="${VCS.esc(r.name)}"` +
       (jobId ? ` data-job-id="${VCS.esc(jobId)}"` : '') +
@@ -386,10 +510,10 @@
         '总 DOS 出图(需本地 vasprun.xml)', 'Plot total DOS (requires a local vasprun.xml)'))}">DOS</button>` +
       (isQuick
         ? `<button class="lnk localrun" title="${VCS.esc(tr('runtime.jobs.action.local_run_title', {},
-          '在本机跑该作业(需设置页配置本地软件命令)',
-          'Run this job locally (configure the local software command on the Settings page)'))}">${VCS.esc(tr(
+          '展开本机运行命令和日志',
+          'Open local run commands and logs'))}">${VCS.esc(tr(
           'runtime.jobs.action.local_run', {}, '本机运行', 'Local run'))}</button>` : '') +
-      (r.state === 'DONE'
+      (r.state === 'DONE' && ledgerIsCurrent()
         ? `<button class="lnk derive" title="${VCS.esc(tr('runtime.jobs.action.derive_title', {},
           '派生频率(ZPE)/电子结构静态/AIMD 作业',
           'Derive frequency (ZPE), electronic-structure static, or AIMD jobs'))}">${VCS.esc(tr(
@@ -416,13 +540,6 @@
     };
   }
 
-  function projectKindForGroup(group) {
-    const allRows = State.rows.filter(row =>
-      String(row.project_id || '') === String(group.projectId || ''));
-    return allRows.length && allRows.every(row => row.role === 'molecule')
-      ? 'molecule_library' : 'adsorption';
-  }
-
   function groupBodyId(key) {
     let hash = 2166136261;
     const text = String(key || '');
@@ -434,9 +551,9 @@
   }
 
   // 组头行:项目名 + done/total 进度 + 细进度条 + 聚合状态;全 DONE 给「算 ΔE」
-  function groupHeadHtml(key, label, rows, isProject, projectKind, projectId) {
+  function groupHeadHtml(key, label, rows, isProject, projectKind, projectId, complete = true) {
     const st = groupStats(rows);
-    const open = State.expanded.has(key);
+    const open = groupIsOpen(key);
     const pct = st.total ? Math.round(st.done / st.total * 100) : 0;
     let agg;
     if (st.need) agg = `<span class="pill fail"><i></i>${VCS.esc(tr(
@@ -447,7 +564,7 @@
     else if (st.done === st.total) agg = VCS.pill('DONE');
     else agg = `<span class="pill q"><i></i>${VCS.esc(tr(
       'runtime.jobs.group.pending_submit', {}, '待提交', 'Pending submission'))}</span>`;
-    const allDone = st.total > 0 && st.done === st.total;
+    const allDone = State.ledgerStatus === 'ready' && complete && st.total > 0 && st.done === st.total;
     const action = open
       ? tr('runtime.jobs.group.collapse', {}, '折叠', 'Collapse')
       : tr('runtime.jobs.group.expand', {}, '展开', 'Expand');
@@ -462,8 +579,10 @@
         action, count: st.total,
       }, '{action}组内 {count} 个作业', '{action} {count} jobs in this group'))}">` +
       `<span class="caret" aria-hidden="true">${open ? '▾' : '▸'}</span>` +
-      `<b class="grp-name">${VCS.esc(label)}</b>` +
-      (isProject ? `<span class="grp-tag">${projectKind === 'molecule_library'
+      `<b class="grp-name" data-i18n-raw>${VCS.esc(label)}</b>` +
+      (isProject ? `<span class="grp-tag">${projectKind === 'standalone'
+        ? VCS.esc(tr('runtime.jobs.group.standalone', {}, '单独作业', 'Standalone jobs'))
+        : projectKind === 'molecule_library'
         ? VCS.esc(tr('runtime.jobs.group.molecule_library', {}, '分子参考库', 'Molecule reference library'))
         : VCS.esc(tr('runtime.jobs.group.adsorption_project', {}, '吸附能项目', 'Adsorption-energy project'))}</span>` : '') +
       `<span class="grp-prog">${VCS.esc(tr('runtime.jobs.group.progress', {
@@ -471,7 +590,7 @@
       }, '{done}/{total} 完成', '{done}/{total} complete'))}</span>` +
       `<span class="grp-bar" aria-hidden="true"><i style="width:${pct}%"></i></span></button>` +
       agg +
-      (isProject && projectKind !== 'molecule_library' && allDone
+      (isProject && projectKind === 'adsorption' && allDone
         ? ` <button class="btn grp-de" data-proj="${VCS.esc(label)}" ` +
           `data-project-id="${VCS.esc(projectId || '')}" ` +
           `title="${VCS.esc(tr('runtime.jobs.group.energy_title', {},
@@ -485,15 +604,23 @@
   function renderTable() {
     const card = ensureTableScrollRegion();
     if (!card) return;
+    closeInlinePolls(card);
+    const scoped = scopedRows();
+    const rows0 = visibleRows(scoped);
+    updateSearchCount(rows0.length, scoped.length);
     const hadSelection = State.selected.size > 0;
-    if (!State.rows.length) {
+    if (!scoped.length) {
       State.selected.clear();
       if (hadSelection) publishJobContextCleared();
-      const unavailable = State.ledgerStatus === 'unavailable';
+      const unavailable = State.ledgerStatus !== 'ready';
       card.innerHTML = `<div class="empty"><p>${VCS.esc(unavailable
         ? tr('runtime.jobs.empty.ledger_unavailable', {},
           '作业台账暂时不可用；这不表示当前没有作业，请稍后重试',
           'The job ledger is temporarily unavailable. This does not mean there are no jobs; retry shortly')
+        : State.scopeProjectId !== null
+          ? State.scopeProjectId
+            ? tr('jobs.scope.empty', {}, '当前项目没有已登记的作业。', 'No registered jobs for this project.')
+            : tr('jobs.scope.choose', {}, '请先选择项目。', 'Select a project first.')
         : tr('runtime.jobs.empty.none_managed', {},
           '还没有纳管的作业 — 去生成页产出四件套,或从集群队列认领已有作业',
           'No managed jobs yet. Create a four-file input set on the Generate page or claim an existing job from the cluster queue'))}</p></div>`;
@@ -502,11 +629,10 @@
       return;
     }
     // 丢弃已不在台账里的选中项
-    const present = new Set(State.rows.map(r => r.dir));
+    const present = new Set(scoped.map(r => r.dir));
     State.selected.forEach(d => { if (!present.has(d)) State.selected.delete(d); });
     if (hadSelection && !State.selected.size) publishJobContextCleared();
 
-    const rows0 = visibleRows();
     if (!rows0.length) {
       card.innerHTML = `<div class="empty"><p>${VCS.esc(tr('runtime.jobs.empty.no_filter_match', {},
         '当前筛选无匹配作业 — 调整上方筛选条件',
@@ -521,12 +647,14 @@
     const single = [];
     rows0.forEach(r => {
       const rowProjectId = String(r.project_id || '').trim();
-      if (r.project && rowProjectId) {
+      if (rowProjectId) {
         const groupKey = 'id:' + rowProjectId;
         if (!groups.has(groupKey)) {
           groups.set(groupKey, {
-            label: r.project,
+            label: State.projectLabels.get(rowProjectId) || r.project ||
+              tr('workspace.context.unnamed', {}, '未命名项目', 'Unnamed project'),
             projectId: rowProjectId,
+            moleculeOnly: true, standaloneOnly: true, complete: true,
             rows: [],
           });
         }
@@ -536,6 +664,15 @@
       }
     });
 
+    // 只扫描一次完整项目集合，搜索命中已完成子集不能让未完成的项目出现 ΔE 入口。
+    for (const row of scoped) {
+      const group = groups.get('id:' + row.project_id);
+      if (!group) continue;
+      if (row.role === 'standalone') continue;
+      group.standaloneOnly = false;
+      if (row.role !== 'molecule') group.moleculeOnly = false;
+      if (row.state !== 'DONE') group.complete = false;
+    }
     let h = `<table aria-label="${VCS.esc(tr('runtime.jobs.table.label', {},
       '作业列表', 'Job list'))}"><thead><tr>` +
       `<th scope="col" class="chk" aria-label="${VCS.esc(tr('runtime.jobs.table.select_column', {},
@@ -558,17 +695,18 @@
       groups.forEach((group, groupKey) => {
         const rows = group.rows;
         const key = 'p:' + groupKey;
-        const open = State.expanded.has(key);
-        const projectKind = projectKindForGroup(group);
+        const open = groupIsOpen(key);
+        const projectKind = group.standaloneOnly ? 'standalone'
+          : group.moleculeOnly ? 'molecule_library' : 'adsorption';
         h += '<tbody class="job-group-heading">' + groupHeadHtml(
-          key, group.label, rows, true, projectKind, group.projectId) + '</tbody>' +
+          key, group.label, rows, true, projectKind, group.projectId, group.complete) + '</tbody>' +
           `<tbody id="${groupBodyId(key)}" class="job-group-body">`;
         rows.forEach(r => { h += rowHtml(r, key, !open); });
         h += '</tbody>';
       });
       if (single.length) {
         const key = 's:_single';
-        const open = State.expanded.has(key);
+        const open = groupIsOpen(key);
         h += '<tbody class="job-group-heading">' +
           groupHeadHtml(key, tr('runtime.jobs.group.standalone', {}, '单独作业', 'Standalone jobs'),
             single, false, '', '') + '</tbody>' +
@@ -584,27 +722,28 @@
   }
 
   function renderLedgerState() {
-    const el = $('#jobs-ledger-state');
-    if (!el) return;
-    if (State.ledgerStatus === 'ready') {
-      el.hidden = true;
-      el.textContent = '';
-      el.className = 'jobs-ledger-state';
-      return;
+    const messages = [];
+    if (State.ledgerStatus === 'stale') {
+      messages.push(tr('runtime.jobs.ledger.showing_last_good', { error: State.ledgerError },
+        '刷新失败，当前记录仅供查看。请刷新后再操作。{error}',
+        'Refresh failed. Previous records are read-only until refreshed. {error}'));
+    } else if (State.ledgerStatus === 'unavailable') {
+      messages.push(tr('runtime.jobs.ledger.unavailable', { error: State.ledgerError },
+        '作业台账不可用：{error}', 'Job ledger unavailable: {error}'));
     }
-    el.hidden = false;
-    const hasLastGood = State.ledgerStatus === 'stale';
-    el.className = 'jobs-ledger-state ' + (hasLastGood ? 'stale' : 'unavailable');
-    el.textContent = hasLastGood
-      ? tr('runtime.jobs.ledger.showing_last_good', { error: State.ledgerError },
-        '当前显示上次成功读取的数据；本次刷新失败：{error}',
-        'Showing the last successfully loaded data; this refresh failed: {error}')
-      : tr('runtime.jobs.ledger.unavailable', { error: State.ledgerError },
-        '作业台账不可用：{error}', 'Job ledger unavailable: {error}');
+    if (State.ledgerExcluded) messages.push(tr('jobs.ledger.excluded',
+      {count:State.ledgerExcluded}, '有 {count} 条记录不可读或重复。统计仅包括可读作业，请检查台账和 job.yaml。',
+      '{count} entries are unreadable or duplicated. Totals cover readable jobs only. Check the ledger and job.yaml.'));
+    for (const el of [$('#jobs-ledger-state'), $('#local-ledger-state')]) {
+      if (!el) continue;
+      el.hidden = !messages.length;
+      el.className = 'jobs-ledger-state ' + (State.ledgerStatus === 'unavailable' ? 'unavailable' : 'stale');
+      el.textContent = messages.join(' ');
+    }
   }
 
   function selectedRows() {
-    return State.rows.filter(row => State.selected.has(row.dir));
+    return scopedRows().filter(row => State.selected.has(row.dir));
   }
 
   function resourceForecastSelectionKey(rows) {
@@ -701,7 +840,7 @@
     if (!panel || !output || !reasonWrap || !button) return;
     const key = resourceForecastSelectionKey(selectedRows());
     if (key !== State.reuseAdvisorySelection) invalidateReuseAdvisory(key);
-    button.disabled = !key || State.reuseAdvisoryStatus === 'loading';
+    button.disabled = !ledgerIsCurrent() || !key || State.reuseAdvisoryStatus === 'loading';
     panel.hidden = State.reuseAdvisoryStatus === 'idle';
     panel.className = `jobs-reuse-advisory ${State.reuseAdvisoryStatus}`;
     panel.setAttribute('aria-busy', State.reuseAdvisoryStatus === 'loading' ? 'true' : 'false');
@@ -809,6 +948,7 @@
   }
 
   async function referenceExistingResult(button) {
+    if (!requireCurrentLedger()) return;
     const targetId = String(button && button.dataset.targetJobId || '');
     const sourceId = String(button && button.dataset.sourceJobId || '');
     if (!targetId || !sourceId) return;
@@ -817,7 +957,7 @@
       target: targetId, source: sourceId,
     }, '为 {target} 新建 provenance 节点并引用 {source}？来源将再次重验；不会继承 accepted/final。',
     'Create a new provenance node for {target} referencing {source}? The source will be revalidated; accepted/final are not inherited.'));
-    if (!confirmed) return;
+    if (!confirmed || !requireCurrentLedger() || !button.isConnected) return;
     button.disabled = true;
     const result = await VCS.call('jobs_reference_existing_result', targetId, sourceId,
       operationId('reuse-reference'), reason);
@@ -974,6 +1114,7 @@
   }
 
   function renderSelectionTray() {
+    renderQsNext();
     const tray = $('#jobs-selection-tray');
     const list = $('#jobs-selection-list');
     const summary = $('#jobs-selection-summary');
@@ -1006,8 +1147,7 @@
       : tr('runtime.jobs.selection.expand', {}, '查看明细', 'Review details');
     list.hidden = !State.selectionTrayExpanded;
     list.innerHTML = rows.map(row => {
-      const project = String(row.project || tr('runtime.jobs.group.standalone', {},
-        '单独作业', 'Standalone jobs'));
+      const project = jobProjectLabel(row);
       const cluster = String(row.cluster || tr('runtime.jobs.selection.unbound', {},
         '未绑定集群', 'Unbound'));
       return `<li><div><b>${VCS.esc(row.name || base(row.dir))}</b>` +
@@ -1033,11 +1173,15 @@
   function setOperationControlsBusy(busy) {
     OPERATION_BUTTONS.forEach(id => {
       const button = $('#' + id);
-      if (button) button.disabled = !!busy;
+      if (button) button.disabled = !!busy || !ledgerIsCurrent();
     });
+    const clean = $('#jb-clean');
+    if (clean) clean.disabled = !!busy || !ledgerIsCurrent() || !State.stale.length;
+    renderQsNext();
   }
 
   function renderOperationQueue() {
+    setOperationControlsBusy(!!State.activeOperation);
     const box = $('#jobs-operation-queue');
     const active = $('#jobs-operation-active');
     const history = $('#jobs-operation-history');
@@ -1054,8 +1198,8 @@
       `<li class="${VCS.esc(item.status)}"><b>${VCS.esc(item.label)}</b>` +
       `<span>${VCS.esc(tr('runtime.jobs.operation.history_item', {
         count: item.dirs.length, status: item.status,
-      }, '{count} 个作业 · {status}', '{count} jobs · {status}'))}</span></li>`).join('');
-    setOperationControlsBusy(!!op);
+      }, '{count} 个作业 · {status}', '{count} jobs · {status}'))}</span>` +
+      (item.error ? `<small>${VCS.esc(item.error)}</small>` : '') + '</li>').join('');
   }
 
   function publishWorkspaceOperation(op) {
@@ -1116,14 +1260,42 @@
   const STATUS_GROUP = {
     run: ['RUNNING'], queue: ['QUEUED', 'SUBMITTED', 'UPLOADED'], done: ['DONE'],
     fail: ['FAILED', 'UNCONVERGED'], need: ['NEEDS_HUMAN'],
+    attention: ['FAILED', 'UNCONVERGED', 'NEEDS_HUMAN'],
   };
-  function visibleRows() {
+  function searchTerms() {
+    const field = $('#jf-search');
+    return String((field && field.value) || '').normalize('NFKC').toLowerCase()
+      .split(/\s+/).filter(Boolean);
+  }
+
+  function matchesTerms(row, terms) {
+    if (!terms.length) return true;
+    const text = [row.name, row.project, row.project_id, row.task, row.task_type, row.engine,
+      row.job_id, row.cluster, row.state, row.role, roleLabel(row.role)]
+      .join(' ').normalize('NFKC').toLowerCase();
+    return terms.every(term => text.includes(term));
+  }
+
+  function updateSearchCount(count, total) {
+    const active = searchTerms().length > 0;
+    const clear = $('#jf-clear');
+    if (clear) clear.hidden = !active;
+    const output = $('#jf-matches');
+    if (!output) return;
+    output.hidden = !active;
+    output.textContent = State.ledgerStatus === 'unavailable'
+      ? tr('jobs.search.unavailable', {}, '台账不可用', 'Ledger unavailable')
+      : tr('jobs.search.count', { shown: count, total },
+        '匹配 {shown} / {total}', '{shown} / {total} matches');
+  }
+
+  function visibleRows(source = scopedRows()) {
     const fc = ($('#jf-cluster') && $('#jf-cluster').value) || '';
     const fs = ($('#jf-status') && $('#jf-status').value) || '';
     const so = ($('#jf-sort') && $('#jf-sort').value) || 'time';
-    let rows = State.rows.slice();
-    if (fc) rows = rows.filter(r => (r.cluster || '') === fc);
-    if (fs && STATUS_GROUP[fs]) rows = rows.filter(r => STATUS_GROUP[fs].indexOf(r.state) >= 0);
+    const terms = searchTerms();
+    const rows = source.filter(row => (!fc || (row.cluster || '') === fc) &&
+      jobMatchesStatusFilter(row, fs) && matchesTerms(row, terms));
     if (so === 'name') rows.sort((a, b) => String(a.name).localeCompare(String(b.name)));
     else if (so === 'state') rows.sort((a, b) => String(a.state).localeCompare(String(b.state)));
     else rows.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
@@ -1156,11 +1328,15 @@
   }
 
   function revealSelectedJob(row) {
+    if (!projectRow(row)) return false;
     const explicitCluster = explicitJobRouteFilter('cluster');
     const explicitStatus = explicitJobRouteFilter('status');
     if ((explicitCluster && String(row.cluster || '') !== explicitCluster) ||
         !jobMatchesStatusFilter(row, explicitStatus)) return false;
 
+    const search = $('#jf-search');
+    if (search && !matchesTerms(row, searchTerms())) search.value = '';
+    collapsedMatches.delete(row.project && row.project_id ? 'p:id:' + row.project_id : 's:_single');
     const cluster = $('#jf-cluster');
     if (cluster && cluster.value && String(row.cluster || '') !== cluster.value) {
       cluster.value = '';
@@ -1206,9 +1382,26 @@
       option => option.value === restoredSort)) sort.value = restoredSort;
   }
 
+  // 关键词有匹配时临时展开分组。清空搜索后还原手动设置，筛选不会改写选中集。
+  let previousQuery = '';
+  const collapsedMatches = new Set();
+
+  function groupIsOpen(key) {
+    const current = JSON.stringify([State.scopeProjectId, ...searchTerms()]);
+    if (current !== previousQuery) {
+      collapsedMatches.clear();
+      previousQuery = current;
+    }
+    return State.scopeProjectId !== null || searchTerms().length
+      ? !collapsedMatches.has(key) : State.expanded.has(key);
+  }
+
   // 组头折叠开关:记忆到 State.expanded(重载/自动刷新后保持)
   function toggleGroup(key, restoreFocus) {
-    if (State.expanded.has(key)) State.expanded.delete(key);
+    if (State.scopeProjectId !== null || searchTerms().length) {
+      if (groupIsOpen(key)) collapsedMatches.add(key);
+      else collapsedMatches.delete(key);
+    } else if (State.expanded.has(key)) State.expanded.delete(key);
     else State.expanded.add(key);
     renderTable();
     if (restoreFocus) {
@@ -1279,7 +1472,7 @@
     let projName = '';
     let projectId = '';
     if (dirs.length) {
-      const row = State.rows.find(r => r.dir === dirs[0]);
+      const row = projectRow(State.rows.find(r => r.dir === dirs[0]));
       if (row && row.project) {
         projName = row.project;
         projectId = String(row.project_id || '').trim();
@@ -1299,10 +1492,23 @@
   }
 
   function renderStats() {
+    const scope = $('#jobs-project-scope');
+    const page = $('#page-jobs');
+    const label = $('#jobs-project-label');
+    if (page) page.classList.toggle('is-project-scope', State.scopeProjectId !== null);
+    if (scope) scope.hidden = State.scopeProjectId === null;
+    if (label) label.textContent = State.scopeProjectId
+      ? tr('jobs.scope.current', {}, '仅当前项目', 'Current project only')
+      : tr('jobs.scope.choose', {}, '请先选择项目。', 'Select a project first.');
     const el = $('#jobs-stats');
     if (!el) return;
-    const n = State.rows.length;
-    const c = s => State.rows.filter(r => r.state === s).length;
+    const scoped = scopedRows();
+    const n = scoped.length;
+    if (!n && State.ledgerStatus !== 'ready') {
+      el.textContent = tr('dashboard.data.unavailable', {}, '数据暂不可用', 'Data unavailable');
+      return;
+    }
+    const c = s => scoped.filter(r => r.state === s).length;
     const run = c('RUNNING');
     const queue = c('QUEUED') + c('SUBMITTED') + c('UPLOADED');
     const done = c('DONE');
@@ -1317,7 +1523,7 @@
   function renderStale() {
     const el = $('#jobs-stale');
     if (!el) return;
-    el.textContent = State.stale.length
+    el.textContent = ledgerIsCurrent() && State.stale.length
       ? tr('runtime.jobs.stale.hidden_summary', { count: State.stale.length },
         '已隐藏 {count} 个失效条目(目录或 job.yaml 已不存在)——点「清理失效条目」一键移出台账',
         '{count} stale entries are hidden because their directory or job.yaml no longer exists. Select "Clean stale entries" to remove them from the ledger')
@@ -1325,6 +1531,11 @@
   }
 
   // ── 选中:单击单选、ctrl/cmd 多选;双击打开目录 ───────────────────────────
+  function trajectoryUnavailable() {
+    VCS.toast(tr('runtime.jobs.trajectory.unavailable', {},
+      '轨迹播放器当前不可用', 'The trajectory player is unavailable'), 'fail');
+  }
+
   function bindTable() {
     const card = $('#jobs-card');
     if (!card) return;
@@ -1366,15 +1577,14 @@
         e.stopPropagation();
         const jobId = String(tr.dataset.jobId || '');
         if (!jobId || typeof VCS.showTrajectory !== 'function') {
-          VCS.toast(tr('runtime.jobs.trajectory.unavailable', {},
-            '轨迹播放器当前不可用', 'The trajectory player is unavailable'), 'fail');
+          trajectoryUnavailable();
           return;
         }
-        const row = State.rows.find(item => stableJobId(item) === jobId) || null;
+        const matches = State.rows.filter(item => stableJobId(item) === jobId);
+        const row = matches.length === 1 ? projectRow(matches[0]) : null;
         const routeOwner = issueTrajectoryOwner(row);
         if (!routeOwner) {
-          VCS.toast(tr('runtime.jobs.trajectory.unavailable', {},
-            '轨迹播放器当前不可用', 'The trajectory player is unavailable'), 'fail');
+          trajectoryUnavailable();
           return;
         }
         VCS.showTrajectory(jobId, tr.dataset.name || jobId, routeOwner);
@@ -1422,9 +1632,9 @@
       publishCurrentJobSelection(dir);
     });
     card.addEventListener('dblclick', async e => {
-      const tr = e.target.closest('tr[data-dir]');
-      if (!tr) return;
-      const r = await VCS.call('open_dir', tr.dataset.dir);
+      const target = e.target.closest('tr[data-dir]');
+      if (!target || e.target.closest('button, input, a')) return;
+      const r = await VCS.call('open_dir', target.dataset.dir);
       if (r && r.error) VCS.log(tr('runtime.jobs.directory.open_failed', { error: r.error },
         '打开目录失败:{error}', 'Failed to open directory: {error}'), 'failc');
     });
@@ -1442,7 +1652,8 @@
     return { ok: true, password: pw };
   }
 
-  async function remote(name, invoke) {
+  async function remote(name, invoke, checkTargets = null) {
+    if (checkTargets) checkTargets();
     const acq = await acquirePassword(name);
     if (!acq.ok) {
       VCS.log(tr('runtime.jobs.remote.cancelled_no_password', {},
@@ -1451,11 +1662,13 @@
     }
     let password = acq.password;
     let trust = false;
-    let res = await invoke(password, trust);
     for (;;) {
+      if (checkTargets) checkTargets();
+      const res = await invoke(password, trust);
       if (!res) return res;
-      if (res.cancelled) return null;
-      if (res.needPassword) { password = res.password; res = await invoke(password, trust); continue; }
+      // jobs_cancel_batch 的 cancelled 是作业号数组，只有布尔值 true 表示用户退出对话框。
+      if (res.cancelled === true) return null;
+      if (res.needPassword) { password = res.password; continue; }
       if (res.needs_trust) {
         const pin = await VCS.confirmHostKey(res);
         if (!pin) {
@@ -1464,11 +1677,42 @@
           return null;
         }
         trust = pin;
-        res = await invoke(password, trust);
         continue;
       }
       return res;
     }
+  }
+
+  // 只有逐项确认目标数与成功数都一致时，队列才显示成功。未知结果只提示核对。
+  function batchOutcome(response, expected) {
+    const rows = Array.isArray(response.results) ? response.results : [];
+    const cancelled = Array.isArray(response.cancelled) ? response.cancelled.length : 0;
+    const count = rows.filter(row => Array.isArray(row) && row[1] === true).length + cancelled;
+    const failed = Array.isArray(response.failed) ? response.failed.length : 0;
+    const manual = response.recovery_count || (response.recovery_details || []).length ||
+      (response.requires_manual_recovery ? 1 : 0);
+    let error = '';
+    if (manual) {
+      error = tr('jobs.batch.review', { count: manual },
+        '有 {count} 项远端结果未确认。请先人工核对调度器，勿重复操作。',
+        'Manually verify {count} unconfirmed remote outcomes with the scheduler before retrying.');
+    } else if (response.ok === false || response.busy || response.error || failed ||
+               rows.length + cancelled !== expected || count !== expected) {
+      error = tr('jobs.batch.incomplete', { count, total: expected },
+        '仅确认 {count} / {total} 项成功，请查看操作日志。',
+        'Confirmed {count} of {total} operations. Review the log.');
+    }
+    return { status: error ? 'failed' : 'succeeded', error, value: response };
+  }
+
+  async function finishBatch(response, expected) {
+    const outcome = batchOutcome(response, expected);
+    if (outcome.error) {
+      VCS.log(outcome.error, 'failc');
+      VCS.toast(outcome.error, 'fail');
+    }
+    await reload();
+    return outcome;
   }
 
   // 结果逐条日志。triple: [dir, ok, msg];否则 [dir, msg]
@@ -1504,9 +1748,9 @@
     }, '{key}:{old} → {value}{reason}', '{key}: {old} → {value}{reason}');
   }
 
-  function toggleDeriveRow(tr) {
-    const dir = tr.dataset.dir, name = tr.dataset.name || dir;
-    const next = tr.nextElementSibling;
+  function toggleDeriveRow(target) {
+    const dir = target.dataset.dir, name = target.dataset.name || dir;
+    const next = target.nextElementSibling;
     if (next && next.classList.contains('derive-row') && next.dataset.for === dir) {
       next.remove(); return;                         // 再点收起
     }
@@ -1537,7 +1781,7 @@
       '<input class="ipt" data-aimd-steps value="10000" style="width:72px"></label>' +
       `<button class="btn quiet" data-daimd>${VCS.esc(tr('runtime.jobs.derive.aimd_action', {},
         '派生 AIMD', 'Derive AIMD'))}</button></div></td>`;
-    tr.parentNode.insertBefore(row, tr.nextSibling);
+    target.parentNode.insertBefore(row, target.nextSibling);
     row.querySelector('[data-dfreq]').addEventListener('click', () => doDeriveFreq(dir, name));
     row.querySelector('[data-dstatic]').addEventListener('click', () => {
       const kinds = Array.from(row.querySelectorAll('input[data-k]:checked')).map(c => c.dataset.k);
@@ -1576,17 +1820,83 @@
   }
 
   // ── 本机运行展开区(quick/gaussian 作业):启动 / 轮询状态 / 停止 ──
-  const LocalRun = { timers: {} };
-  function toggleLocalRow(tr) {
-    const dir = tr.dataset.dir, name = tr.dataset.name || dir;
-    const next = tr.nextElementSibling;
+  const LocalRun = { timers: new Map(), jobs: [], selected: null, page: '' };
+
+  function localJobEligible(row) {
+    return String(row.task || '').startsWith('quick') && !row.cluster;
+  }
+
+  function closeInlinePolls(card) {
+    for (const row of LocalRun.timers.keys()) {
+      if (!row.isConnected || card.contains(row)) stopLocalPoll(row);
+    }
+  }
+
+  function selectLocalJob(job) {
+    const box = $('#local-controls');
+    if (!box) return;
+    closeInlinePolls(box);
+    LocalRun.selected = job || null;
+    box.replaceChildren();
+    if (!job) return;
+    const panel = document.createElement('div');
+    box.appendChild(panel);
+    mountLocalControls(job.dir, job.name, panel);
+  }
+
+  function renderJobTool() {
+    const route = LocalRun.page;
+    const heading = $('#job-tool-name');
+    const definition = VCS.workspace?.routes?.[route];
+    if (heading) heading.textContent = definition
+      ? VCS.t(definition.labelKey, {}, definition.label)
+      : tr('jobs.title', {}, '作业', 'Jobs');
+    if (route !== 'environment-local') return;
+    const select = $('#local-job');
+    if (!select) return;
+    const previous = LocalRun.selected;
+    LocalRun.jobs = ledgerIsCurrent() ? State.rows.filter(localJobEligible) : [];
+    const names = new Set(), duplicates = new Set();
+    for (const job of LocalRun.jobs) {
+      if (names.has(job.name)) duplicates.add(job.name);
+      names.add(job.name);
+    }
+    const placeholder = LocalRun.jobs.length
+      ? tr('jobs.local.choose', {}, '选择本机作业', 'Select a local job')
+      : State.ledgerStatus === 'ready'
+        ? tr('jobs.local.empty', {}, '暂无未绑定集群的快速导入作业', 'No imported jobs available for local use')
+        : tr('jobs.search.unavailable', {}, '台账不可用', 'Ledger unavailable');
+    select.innerHTML = `<option value="">${VCS.esc(placeholder)}</option>` +
+      LocalRun.jobs.map((job, index) => {
+        const label = [job.name, job.engine, duplicates.has(job.name) && job.dir].filter(Boolean);
+        return `<option data-i18n-raw value="${index}">${VCS.esc(label.join(' · '))}</option>`;
+      }).join('');
+    select.disabled = !LocalRun.jobs.length;
+    const index = previous ? LocalRun.jobs.findIndex(row =>
+      row.dir === previous.dir && stableJobId(row) === stableJobId(previous)) : -1;
+    if (index !== -1) {
+      select.value = String(index);
+      const panel = $('#local-controls').firstElementChild;
+      if (panel) localPoll(previous.dir, panel);
+    } else if (previous) selectLocalJob(null);
+  }
+
+  function toggleLocalRow(target) {
+    const dir = target.dataset.dir, name = target.dataset.name || dir;
+    const next = target.nextElementSibling;
     if (next && next.classList.contains('localrun-row') && next.dataset.for === dir) {
-      stopLocalPoll(dir); next.remove(); return;
+      stopLocalPoll(next.firstElementChild); next.remove(); return;
     }
     const row = document.createElement('tr');
     row.className = 'localrun-row';
     row.dataset.for = dir;
-    row.innerHTML = '<td colspan="9"><div class="derive-box">' +
+    row.innerHTML = '<td colspan="9"></td>';
+    target.parentNode.insertBefore(row, target.nextSibling);
+    mountLocalControls(dir, name, row.firstElementChild);
+  }
+
+  function mountLocalControls(dir, name, row) {
+    row.innerHTML = '<div class="derive-box">' +
       `<span class="derive-lbl">${VCS.esc(tr('runtime.jobs.local.heading', {},
         '本机运行:', 'Local run:'))}</span>` +
       `<label>${VCS.esc(tr('runtime.jobs.local.command_template', {},
@@ -1594,14 +1904,13 @@
       `placeholder="${VCS.esc(tr('runtime.jobs.local.command_placeholder', {},
         '如 g16 或 g16 {input} {output}', 'For example, g16 or g16 {input} {output}'))}" ` +
       'style="width:280px"></label>' +
-      `<button class="btn quiet" data-lr-start>${VCS.esc(tr('runtime.jobs.local.start', {},
+      `<button class="btn primary" type="button" data-lr-start disabled>${VCS.esc(tr('runtime.jobs.local.start', {},
         '启动', 'Start'))}</button>` +
-      `<button class="btn quiet" data-lr-stop>${VCS.esc(tr('runtime.jobs.local.stop', {},
+      `<button class="btn quiet" type="button" data-lr-stop disabled>${VCS.esc(tr('runtime.jobs.local.stop', {},
         '停止', 'Stop'))}</button>` +
       `<span class="lr-state sub" data-lr-state>${VCS.esc(tr('runtime.jobs.local.not_running', {},
         '未运行', 'Not running'))}</span>` +
-      '<pre class="mono lr-log" data-lr-log style="margin:6px 0 0;max-height:16vh"></pre></div></td>';
-    tr.parentNode.insertBefore(row, tr.nextSibling);
+      '<pre class="mono lr-log" data-lr-log style="margin:6px 0 0;max-height:26vh"></pre></div>';
     row.querySelector('[data-lr-start]').addEventListener('click', () => localStart(dir, name, row));
     row.querySelector('[data-lr-stop]').addEventListener('click', () => localStop(dir, row));
     localPoll(dir, row);   // 立即拉一次状态
@@ -1615,31 +1924,52 @@
     }
     VCS.log(tr('runtime.jobs.local.starting', { name, command: tmpl },
       '本机运行启动:{name}({command})…', 'Starting local run: {name} ({command})…'));
-    const r = await VCS.call('local_run_start', dir, tmpl);
+    row.querySelector('[data-lr-start]').disabled = true;
+    const r = await VCS.call('local_run_start', dir, tmpl).catch(() => null);
     if (!r || r.ok === false || r.error) {
       VCS.log(tr('runtime.jobs.local.start_failed', {
         error: (r && r.error) || tr('runtime.jobs.common.unknown_error', {},
           '未知错误', 'Unknown error'),
-      }, '本机运行启动失败:{error}', 'Failed to start local run: {error}'), 'failc'); return;
+      }, '本机运行启动失败:{error}', 'Failed to start local run: {error}'), 'failc');
+      await localPoll(dir, row);
+      return;
     }
     VCS.log(tr('runtime.jobs.local.started', { pid: r.pid, command: (r.cmd || []).join(' ') },
       '本机运行已启动:pid {pid}({command})', 'Local run started: PID {pid} ({command})'), 'okc');
-    startLocalPoll(dir, row);
+    await localPoll(dir, row);
   }
   async function localStop(dir, row) {
-    const r = await VCS.call('local_run_cancel', dir);
+    if (!await VCS.confirm(tr('jobs.local.stop_confirm', { name: base(dir) },
+      '停止本机作业“{name}”？', 'Stop the local job “{name}”?'))) return;
+    if (!row.isConnected || row.querySelector('[data-lr-stop]').disabled) return;
+    row.querySelector('[data-lr-stop]').disabled = true;
+    const r = await VCS.call('local_run_cancel', dir).catch(() => null);
     if (r && r.ok) {
       VCS.log(tr('runtime.jobs.local.stopped', { name: base(dir) },
         '已停止本机作业:{name}', 'Stopped local job: {name}'), 'okc');
-      localPoll(dir, row);
     } else VCS.log(tr('runtime.jobs.local.stop_failed', {
       error: (r && r.error) || tr('runtime.jobs.common.unknown', {}, '未知', 'Unknown'),
     }, '停止失败:{error}', 'Failed to stop local run: {error}'), 'failc');
+    await localPoll(dir, row);
   }
   async function localPoll(dir, row) {
-    const r = await VCS.call('local_run_status', dir);
-    if (!r || !r.ok) return;
+    if (!row.isConnected || $('#page-jobs')?.hidden) return;
+    stopLocalPoll(row);
+    const request = { timer: null };
+    LocalRun.timers.set(row, request);
+    const r = await VCS.call('local_run_status', dir).catch(() => null);
+    if (LocalRun.timers.get(row) !== request) return;
+    if (!row.isConnected || $('#page-jobs')?.hidden) { stopLocalPoll(row); return; }
+    const running = r?.ok === true && r.state === 'RUNNING';
+    row.querySelector('[data-lr-start]').disabled = !(r?.ok === true &&
+      ['NOT_STARTED','DONE','FAILED'].includes(r.state));
+    row.querySelector('[data-lr-stop]').disabled = !running;
     const st = row.querySelector('[data-lr-state]');
+    if (!r || !r.ok) {
+      st.textContent = tr('dashboard.data.unavailable', {}, '数据暂不可用', 'Data unavailable');
+      stopLocalPoll(row);
+      return;
+    }
     if (st) st.textContent = r.exit_code != null
       ? tr('runtime.jobs.local.status_with_exit', { state: r.state || '?', code: r.exit_code },
         '状态:{state}(退出码 {code})', 'Status: {state} (exit code {code})')
@@ -1649,15 +1979,12 @@
     if (log) log.textContent = tr('runtime.jobs.common.raw_message', {
       message: r.log_tail || '',
     }, '{message}', '{message}');
-    if (r.state === 'DONE' || r.state === 'FAILED') stopLocalPoll(dir);
+    if (running) request.timer = setTimeout(() => localPoll(dir, row), 4000);
+    else stopLocalPoll(row);
   }
-  function startLocalPoll(dir, row) {
-    stopLocalPoll(dir);
-    LocalRun.timers[dir] = setInterval(() => localPoll(dir, row), 4000);
-    localPoll(dir, row);
-  }
-  function stopLocalPoll(dir) {
-    if (LocalRun.timers[dir]) { clearInterval(LocalRun.timers[dir]); delete LocalRun.timers[dir]; }
+  function stopLocalPoll(row) {
+    clearTimeout(LocalRun.timers.get(row)?.timer);
+    LocalRun.timers.delete(row);
   }
 
   async function doDeriveFreq(dir, name) {
@@ -1776,6 +2103,7 @@
         'Select one or more jobs to submit from the list'), 'failc');
       return;
     }
+    const checkTargets = captureOperationTargets(dirs, name);
     let reuseResult;
     if (name) reuseResult = await inspectSelectedReuse(true, name);
     else reuseResult = await inspectSelectedReuse(true);
@@ -1787,6 +2115,7 @@
     }
     const requiresReason = (reuseResult.targets || []).some(
       target => target.requires_explicit_choice);
+    try { checkTargets(); } catch (_) { return; }
     if (requiresReason) {
       const reason = String($('#jobs-reuse-reason') && $('#jobs-reuse-reason').value || '').trim();
       if (!reason) {
@@ -1807,20 +2136,21 @@
       }
     }
     return withExclusiveOperation('submit', actionLabel, dirs, name, async op => {
+      checkTargets();
       const prof = State.profiles[name];
       const ok = await VCS.confirm(tr('runtime.jobs.submit.confirm', {
         count: dirs.length,
         server: name,
         remote_root: prof.remote_root || tr('runtime.jobs.common.not_set', {}, '(未设置)', '(Not set)'),
-        script_mode: prof.script_mode,
-      }, '将上传并提交 {count} 个作业到「{server}」\n远程根目录:{remote_root}\n脚本模式:{script_mode}\n\n继续?',
-      'Upload and submit {count} jobs to "{server}"?\nRemote root: {remote_root}\nScript mode: {script_mode}\n\nContinue?'));
+        script_mode: prof.script_mode, targets: operationTargetText(dirs),
+      }, '将上传并提交 {count} 个作业到「{server}」\n{targets}\n\n远程根目录 {remote_root}\n脚本模式 {script_mode}\n\n继续？',
+      'Upload and submit {count} jobs to "{server}"?\n{targets}\n\nRemote root: {remote_root}\nScript mode: {script_mode}\n\nContinue?'));
       if (!ok) return { status: 'cancelled' };
       updateOperation(op, 'running');
       VCS.log(tr('runtime.jobs.submit.connecting', { count: dirs.length },
         '连接并提交 {count} 个作业…', 'Connecting and submitting {count} jobs…'));
       const res = await remote(name, (pw, trust) =>
-        VCS.call('submit_jobs', dirs, name, pw, trust, op.id));
+        VCS.call('submit_jobs', dirs, name, pw, trust, op.id), checkTargets);
       if (!res) return { status: 'cancelled' };
       if (res.error) {
         VCS.log(tr('runtime.jobs.submit.failed', { error: res.error },
@@ -1828,8 +2158,7 @@
         return { status: 'failed', error: res.error, value: res };
       }
       logResults(res.results, true);
-      await reload();
-      return { status: 'succeeded', value: res };
+      return finishBatch(res, dirs.length);
     });
   }
 
@@ -2011,6 +2340,7 @@
       return;
     }
     return withExclusiveOperation('fetch', actionLabel, dirs, name, async op => {
+      const checkTargets = captureOperationTargets(dirs, name);
       const choice = await askFetchFiles(dirs.length);
       if (!choice) return { status: 'cancelled' };
       updateOperation(op, 'running');
@@ -2019,7 +2349,7 @@
         count: dirs.length, files: files ? files.join(', ') : choice.label,
       }, '拉回 {count} 个作业：{files}…', 'Retrieving {count} jobs: {files}…'));
       const res = await remote(name, (pw, trust) =>
-        VCS.call('fetch_jobs', dirs, name, pw, trust, files));
+        VCS.call('fetch_jobs', dirs, name, pw, trust, files), checkTargets);
       if (!res) return { status: 'cancelled' };
       if (res.error) {
         VCS.log(tr('runtime.jobs.fetch.failed', { error: res.error },
@@ -2027,8 +2357,7 @@
         return { status: 'failed', error: res.error, value: res };
       }
       logResults(res.results, true);
-      await reload();
-      return { status: 'succeeded', value: res };
+      return finishBatch(res, dirs.length);
     });
   }
 
@@ -2046,6 +2375,7 @@
       return;
     }
     return withExclusiveOperation('continue', actionLabel, dirs, name, async op => {
+      const checkTargets = captureOperationTargets(dirs, name);
       const ok = await VCS.confirm(tr('runtime.jobs.continue.confirm', {
         count: dirs.length, server: name, targets: operationTargetText(dirs),
       }, '将从 CONTCAR 续算并重投以下 {count} 个作业到「{server}」：\n{targets}\n\nINCAR 冻结。自动托管最多续算 3 轮；这是人工确认，超过 3 轮仍可继续，请自行判断机时与方法合理性。其他不可续算作业仍会被后端跳过。\n\n继续?',
@@ -2055,7 +2385,7 @@
       VCS.log(tr('runtime.jobs.continue.connecting', { count: dirs.length },
         '连接并续算 {count} 个作业…', 'Connecting and continuing {count} jobs…'));
       const res = await remote(name, (pw, trust) =>
-        VCS.call('continue_jobs', dirs, name, pw, trust, op.id));
+        VCS.call('continue_jobs', dirs, name, pw, trust, op.id), checkTargets);
       if (!res) return { status: 'cancelled' };
       if (res.error) {
         VCS.log(tr('runtime.jobs.continue.failed', { error: res.error },
@@ -2063,8 +2393,7 @@
         return { status: 'failed', error: res.error, value: res };
       }
       logResults(res.results, true);
-      await reload();
-      return { status: 'succeeded', value: res };
+      return finishBatch(res, dirs.length);
     });
   }
 
@@ -2393,24 +2722,30 @@
   }
 
   async function doRemove() {
+    if (!requireCurrentLedger()) return;
     const dirs = selectedDirs();
     if (!dirs.length) {
       VCS.log(tr('runtime.jobs.remove.selection_required', {},
         '请先选中要移出台账的作业', 'Select jobs to remove from the ledger'), 'failc');
       return;
     }
+    const checkTargets = captureOperationTargets(dirs);
     const actionLabel = tr('runtime.jobs.remove.action_name', {}, '移出台账', 'Remove from ledger');
     return withExclusiveOperation('remove', actionLabel, dirs, '', async op => {
-      const ok = await VCS.confirm(tr('runtime.jobs.remove.confirm', { count: dirs.length },
-        '把 {count} 个作业移出台账?(不删除磁盘文件)',
-        'Remove {count} jobs from the ledger? Files on disk will not be deleted.'));
+      const ok = await VCS.confirm(tr('runtime.jobs.remove.confirm',
+        {count:dirs.length, targets:operationTargetText(dirs)},
+        '将以下 {count} 个作业移出台账？磁盘文件将保留。\n{targets}',
+        'Remove these {count} jobs from the ledger? Files on disk will be kept.\n{targets}'));
       if (!ok) return { status: 'cancelled' };
+      checkTargets();
       updateOperation(op, 'running');
       const r = await VCS.call('remove_jobs', dirs);
-      if (r && r.error) {
-        VCS.log(tr('runtime.jobs.remove.failed', { error: r.error },
+      if (!r || r.ok !== true || r.error || r.removed !== dirs.length) {
+        const error = r?.error || tr('jobs.ledger.unconfirmed', {},
+          '未能核对移出数量，请刷新台账。', 'Removal count unconfirmed. Refresh the ledger.');
+        VCS.log(tr('runtime.jobs.remove.failed', { error },
           '移出失败:{error}', 'Failed to remove jobs: {error}'), 'failc');
-        return { status: 'failed', error: r.error, value: r };
+        return { status: 'failed', error, value: r };
       }
       VCS.log(tr('runtime.jobs.remove.succeeded', { count: dirs.length },
         '已移出 {count} 个作业', 'Removed {count} jobs from the ledger'), 'okc');
@@ -2420,25 +2755,37 @@
   }
 
   async function doClean() {
+    if (!requireCurrentLedger() || State.scopeProjectId !== null) return;
     if (!State.stale.length) {
       VCS.log(tr('runtime.jobs.stale.none', {},
         '没有失效条目,无需清理', 'There are no stale entries to clean'));
       return;
     }
-    const ok = await VCS.confirm(tr('runtime.jobs.stale.clean_confirm', {
-      count: State.stale.length,
-    }, '将把 {count} 个失效条目(目录或 job.yaml 已不存在)移出台账。\n不删除磁盘文件。继续?',
-    'Remove {count} stale entries whose directory or job.yaml no longer exists from the ledger?\nFiles on disk will not be deleted. Continue?'));
-    if (!ok) return;
-    const r = await VCS.call('clean_stale');
-    if (r && r.error) {
-      VCS.log(tr('runtime.jobs.stale.clean_failed', { error: r.error },
-        '清理失败:{error}', 'Failed to clean stale entries: {error}'), 'failc');
-      return;
-    }
-    VCS.log(tr('runtime.jobs.stale.cleaned', { count: (r && r.removed) || 0 },
-      '已清理 {count} 个失效条目', 'Cleaned {count} stale entries'), 'okc');
-    await reload();
+    const reviewed = [...State.stale];
+    const label = tr('jobs.ledger.cleanup', {}, '清理失效条目', 'Clean stale entries');
+    return withExclusiveOperation('cleanup', label, reviewed, '', async op => {
+      const ok = await VCS.confirm(tr('runtime.jobs.stale.clean_confirm', {
+        count: reviewed.length, targets: reviewed.join('\n'),
+      }, '从台账中移出以下 {count} 个缺少 job.yaml 的条目？已恢复的条目会跳过，磁盘文件将保留。\n{targets}',
+      'Remove these {count} entries with missing job.yaml files? Restored entries are skipped. Files on disk will be kept.\n{targets}'));
+      if (!ok || State.scopeProjectId !== null || !requireCurrentLedger()) return {status:'cancelled'};
+      updateOperation(op, 'running');
+      const r = await VCS.call('clean_stale_jobs', reviewed);
+      if (r?.ok !== true || r.error ||
+          ![r.removed, r.skipped].every(n => Number.isSafeInteger(n) && n >= 0) ||
+          r.removed + r.skipped !== reviewed.length) {
+        const error = r?.error || tr('jobs.ledger.unconfirmed', {},
+          '未能核对移出数量，请刷新台账。', 'Removal count unconfirmed. Refresh the ledger.');
+        VCS.log(tr('runtime.jobs.stale.clean_failed', {error},
+          '清理失败:{error}', 'Failed to clean stale entries: {error}'), 'failc');
+        return { status:'failed', error, value:r };
+      }
+      VCS.log(tr('runtime.jobs.stale.cleaned', {count:r.removed, skipped:r.skipped},
+        '已移出 {count} 个失效条目，跳过 {skipped} 个。', 'Removed {count} stale entries and skipped {skipped}.'),
+        r.skipped ? 'warnc' : 'okc');
+      await reload();
+      return { status:'succeeded', value:r };
+    });
   }
 
   // ── 自动刷新 ───────────────────────────────────────────────────────────────
@@ -2485,46 +2832,82 @@
         '批量取消:请先勾选要取消的作业', 'Batch cancel: select the jobs to cancel'), 'failc');
       return;
     }
+    // 确认、密码和主机校验期间可能有新的台账快照，不能把旧确认应用到新一轮续算。
+    const rows = operationTargetRows(dirs);
+    const targets = rows.map(row => ({
+      dir: row.dir, job_id: String(row.job_id || '').trim(), attempt_id: row.attempt_id,
+    }));
+    const expected = new Set(targets.map(target => target.job_id));
+    if (!ledgerIsCurrent() || expected.size !== dirs.length ||
+        rows.some(row => !['SUBMITTED', 'QUEUED', 'RUNNING'].includes(row.state)) ||
+        targets.some(target => !target.job_id || !/^[a-f0-9]{64}$/.test(target.attempt_id))) {
+      const message = tr('runtime.jobs.cancel.refresh_required', {},
+        '请刷新台账，仅选择有有效作业号的已提交、排队中或运行中作业。未发送取消命令。',
+        'Refresh the ledger and select only submitted, queued or running jobs with valid IDs. No cancellation was sent.');
+      VCS.log(message, 'failc');
+      VCS.toast(message, 'fail');
+      return;
+    }
     return withExclusiveOperation('cancel', actionLabel, dirs, name, async op => {
       if (!await VCS.confirm(tr('runtime.jobs.cancel.confirm', {
-        count: dirs.length, server: name, targets: operationTargetText(dirs),
+        count: dirs.length, server: name, targets: operationTargetText(dirs, true),
       }, '确认在「{server}」取消以下 {count} 个作业？\n{targets}\n\n这会执行 qdel/scancel，并在台账标记 FAILED/用户取消。',
       'Cancel these {count} jobs on "{server}"?\n{targets}\n\nThis runs qdel/scancel and marks them FAILED/user-cancelled in the ledger.'))) {
         return { status: 'cancelled' };
       }
       updateOperation(op, 'running');
       const res = await remote(name, (pw, trust) =>
-        VCS.call('jobs_cancel_batch', dirs, name, pw, trust, op.id));
+        VCS.call('jobs_cancel_batch', targets, name, pw, trust, op.id));
       if (!res) return { status: 'cancelled' };
       if (res.error) {
         VCS.log(tr('runtime.jobs.cancel.failed', { error: res.error },
           '批量取消失败:{error}', 'Batch cancellation failed: {error}'), 'failc');
-        return { status: 'failed', error: res.error, value: res };
       }
-      (res.cancelled || []).forEach(j => VCS.log(tr('runtime.jobs.cancel.job_cancelled', { job_id: j },
+      const cancelled = Array.isArray(res.cancelled) ? res.cancelled.map(String) : [];
+      const confirmed = new Set(cancelled.filter(id => expected.has(id)));
+      confirmed.forEach(j => VCS.log(tr('runtime.jobs.cancel.job_cancelled', { job_id: j },
         '已取消作业号 {job_id}', 'Cancelled job ID {job_id}'), 'okc'));
-      (res.failed || []).forEach(f => VCS.log(tr('runtime.jobs.cancel.job_failed', {
+      (Array.isArray(res.failed) ? res.failed : []).forEach(f => VCS.log(tr('runtime.jobs.cancel.job_failed', {
         job_id: f.job_id, reason: f.reason,
       }, '取消失败 {job_id}:{reason}', 'Cancellation failed for {job_id}: {reason}'), 'failc'));
-      await reload();
-      return { status: 'succeeded', value: res };
+      // 未知、重复或不在原选择中的回执都要保留给用户核对。
+      const mismatch = cancelled.length !== confirmed.size || res.ok !== true ||
+        !Array.isArray(res.failed) || !Array.isArray(res.cancelled);
+      return finishBatch({ ...res, results: [], cancelled: [...confirmed],
+        ok: !mismatch }, dirs.length);
     });
   }
 
   // ── 快速批量提交:父目录扫描 → 四件套补齐 → 建作业 → 自动勾选 ──
   const QS = {
     files: [], scan: null, scanSeq: 0, scanning: false,
-    preparedCount: 0, selectedCount: 0,
+    building: false, consumed: false, prepared: [], skipped: 0,
   };
   function qsSharedIncar() { return ($('#qs-incar') && $('#qs-incar').value.trim()) || ''; }
   function qsBuildable() {
-    return (((QS.scan || {}).items) || []).filter(i => i && i.can_build).length;
+    return QS.scan?.ok === true && !QS.scan.error && Array.isArray(QS.scan.items)
+      ? QS.scan.items.filter(i => i?.can_build === true).length : 0;
   }
   function qsUpdateBuildButton() {
+    const recheck = $('#qs-recheck');
+    if (recheck) recheck.disabled = !QS.files.length || QS.scanning || QS.building;
+    for (const id of ['qs-add','qs-add-dir','qs-incar','qs-incar-btn','qs-lib','qs-lib-btn',
+                      'qs-out','qs-out-btn','qs-calc-type','qs-clearfiles']) {
+      const control = $('#' + id);
+      if (control) control.disabled = QS.building;
+    }
+    const list = $('#qs-filelist');
+    if (list) list.inert = QS.building;
     const btn = $('#qs-build');
     if (!btn) return;
     const n = qsBuildable();
-    btn.disabled = QS.scanning || n === 0;
+    btn.disabled = QS.building || QS.consumed || QS.scanning || n === 0;
+    if (QS.building || QS.consumed) {
+      btn.textContent = QS.building
+        ? tr('jobs.quick.working', {}, '正在准备作业…', 'Preparing jobs…')
+        : tr('jobs.quick.rescan', {}, '再次生成前请重新预检', 'Recheck before preparing again');
+      return;
+    }
     btn.textContent = QS.scanning
       ? tr('runtime.jobs.quick.scanning', {}, '正在扫描…', 'Scanning…')
       : (n ? tr('runtime.jobs.quick.build_count', { count: n },
@@ -2552,19 +2935,37 @@
     return ['blocked', tr('runtime.jobs.quick.status_blocked', {},
       '需要处理', 'Needs attention')];
   }
+  function preparedSelectionMatches() {
+    if (!ledgerIsCurrent() || !QS.prepared.length || State.scopeProjectId !== null ||
+        State.selected.size !== QS.prepared.length) return false;
+    const selected = new Map(selectedRows().map(row => [row.dir, row]));
+    return QS.prepared.every(job => {
+      const row = selected.get(job.dir);
+      return row?.state === 'CREATED' && !row.cluster && stableJobId(row) === job.id;
+    });
+  }
+
   function renderQsNext() {
     const next = $('#qs-next');
-    if (!next || !QS.preparedCount) return;
-    next.hidden = false;
+    if (!next) return;
+    next.hidden = !QS.prepared.length;
+    const matched = preparedSelectionMatches();
+    const submit = $('#qs-go-submit');
+    if (submit) submit.disabled = !matched || QS.building || !!State.activeOperation;
+    if (next.hidden) return;
     const title = $('#qs-next-title');
     const note = $('#qs-next-note');
     if (title) title.textContent = tr('runtime.jobs.quick.prepared_summary', {
-      count: QS.preparedCount,
+      count: QS.prepared.length,
     }, '已准备 {count} 个作业', 'Prepared {count} jobs');
-    if (note) note.textContent = tr('runtime.jobs.quick.selected_for_submit', {
-      count: QS.selectedCount,
-    }, '其中 {count} 个已在下方自动勾选；提交前仍会显示集群与远程目录确认。',
-    '{count} jobs are selected below. The cluster and remote directory will still be confirmed before submission.');
+    const notice = matched
+      ? tr('jobs.quick.selected', {}, '仅勾选本批次的作业。请在提交前核对集群和资源。',
+        'Only this batch is selected. Review the cluster and resources before submission.')
+      : tr('jobs.quick.review_selection', {}, '当前选择与本批次不一致，请在台账中重新核对。',
+        'The current selection differs from this batch. Review it in the ledger.');
+    const skipped = QS.skipped ? tr('jobs.quick.skipped_count', {count:QS.skipped},
+      '跳过 {count} 项，详见操作日志。', '{count} skipped. See the activity log.') : '';
+    if (note) note.textContent = [skipped, notice].filter(Boolean).join(' ');
   }
   function renderQsPreview(r) {
     const box = $('#qs-preview');
@@ -2635,6 +3036,11 @@
     qsUpdateBuildButton();
   }
   async function qsScan() {
+    if (QS.building) return null;
+    QS.prepared = [];
+    QS.skipped = 0;
+    QS.consumed = false;
+    renderQsNext();
     const seq = ++QS.scanSeq;
     if (!QS.files.length) {
       QS.scan = null; QS.scanning = false; renderQsPreview(null); return null;
@@ -2707,13 +3113,14 @@
     }
   }
   async function qsBuild() {
+    if (QS.building || QS.consumed || QS.scanning || State.activeOperation) return;
     if (!QS.files.length) {
       VCS.log(tr('runtime.jobs.quick.input_required', {},
         '快速提交:请先添加 VASP 目录或输入文件',
         'Quick submit: add a VASP directory or input file first'), 'failc');
       return;
     }
-    if (!QS.scan || QS.scanning) await qsScan();
+    if (!QS.scan) { await qsScan(); return; }
     if (!qsBuildable()) {
       VCS.log(tr('runtime.jobs.quick.none_buildable', {},
         '没有可建作业。若只有 POSCAR/CONTCAR，请先选择共享 INCAR；并检查预检中的缺项。',
@@ -2726,6 +3133,20 @@
         '快速提交:请选择输出根目录', 'Quick submit: select an output root directory'), 'failc');
       return;
     }
+    const owner = State.selectionGeneration;
+    QS.building = true;
+    QS.consumed = true;
+    qsUpdateBuildButton();
+    try {
+      await prepareQuickBatch(out, owner);
+    } finally {
+      QS.building = false;
+      qsUpdateBuildButton();
+      renderQsNext();
+    }
+  }
+
+  async function prepareQuickBatch(out, owner) {
     const shared = qsSharedIncar();
     const lib = ($('#qs-lib') && $('#qs-lib').value.trim()) || '';
     const calcType = ($('#qs-calc-type') && $('#qs-calc-type').value) || 'slab';
@@ -2733,14 +3154,34 @@
       '正在生成 / 导入 {count} 个作业；源文件保持不变…',
       'Generating / importing {count} jobs; source files will remain unchanged…'));
     const r = await VCS.call(
-      'quick_submit_build', QS.files, out, '', shared, lib, calcType);
-    if (!r || r.ok === false || r.error) {
+      'quick_submit_build', QS.files, out, '', shared, lib, calcType).catch(() => null);
+    if (r?.registration_failed) {
+      const message = tr('jobs.quick.unregistered', {count:r.jobs?.length || 0},
+        '已创建 {count} 个作业目录，台账登记未完成。请检查输出目录和台账，避免重复生成。',
+        '{count} job folders were created but registration is incomplete. Check the output folder and ledger before retrying.');
+      VCS.log(message + ' ' + (r.error || ''), 'failc');
+      VCS.toast(message,'fail');
+      return;
+    }
+    if (r?.ok === false && r.error) {
       VCS.log(tr('runtime.jobs.quick.build_failed', {
         error: (r && r.error) || tr('runtime.jobs.common.unknown_error', {},
           '未知错误', 'Unknown error'),
       }, '快速提交失败:{error}', 'Quick submit failed: {error}'), 'failc'); return;
     }
-    (r.jobs || []).forEach(j => {
+    const made = Array.isArray(r?.jobs) ? r.jobs : [];
+    if (r?.ok !== true || r.error || !made.length || !Array.isArray(r.skipped) ||
+        made.some(job => job?.registered !== true || !job.id || !job.dir) ||
+        new Set(made.map(job => job.dir)).size !== made.length ||
+        new Set(made.map(job => job.id)).size !== made.length) {
+      const message = tr('jobs.quick.unknown', {},
+        '无法确认生成结果。请先检查输出目录和台账，再决定是否重试。',
+        'Could not confirm the result. Check the output folder and ledger before retrying.');
+      VCS.log(message,'failc');
+      VCS.toast(message,'fail');
+      return;
+    }
+    made.forEach(j => {
       VCS.log(tr('runtime.jobs.quick.job_built', {
         name: j.name, engine: j.engine, path: j.dir,
       }, '已建作业:{name}({engine})→ {path}', 'Built job: {name} ({engine}) → {path}'), 'okc');
@@ -2750,23 +3191,31 @@
     (r.skipped || []).forEach(s => VCS.log(tr('runtime.jobs.quick.skipped', {
       file: s.file, reason: s.reason,
     }, '跳过 {file}:{reason}', 'Skipped {file}: {reason}'), 'warnc'));
-    const made = r.jobs || [];
     VCS.log(tr('runtime.jobs.quick.built_summary', { count: made.length },
       '已建 {count} 个作业并入台账', 'Built and added {count} jobs to the ledger'), 'okc');
     VCS.toast(tr('runtime.jobs.quick.prepared_summary', { count: made.length },
       '已准备 {count} 个作业', 'Prepared {count} jobs'));
     await reload();
-    // 新作业自动勾选；用户仍能在真正远程提交的确认框前增删选择。
-    const present = new Set(State.rows.map(row => row.dir));
-    let selected = 0;
-    made.forEach(job => {
-      if (present.has(job.dir)) { State.selected.add(job.dir); selected += 1; }
+    QS.prepared = made.map(({dir,id}) => ({dir,id}));
+    QS.skipped = r.skipped.length;
+    // A delayed build must not overwrite a later selection or combine distinct batches.
+    if (owner !== State.selectionGeneration || State.scopeProjectId !== null || State.activeOperation) return;
+    const present = new Map(State.rows.map(row => [row.dir,row]));
+    const matches = ledgerIsCurrent() && made.length === qsBuildable() && made.every(job => {
+      const row = present.get(job.dir);
+      return row?.state === 'CREATED' && !row.cluster && stableJobId(row) === job.id;
     });
+    State.selectionGeneration += 1;
+    const hadSelection = State.selected.size > 0;
+    State.selected.clear();
+    if (hadSelection) publishJobContextCleared();
+    if (matches) {
+      made.forEach(job => State.selected.add(job.dir));
+      State.expanded.add('s:_single');
+    }
     renderTable();
     const next = $('#qs-next');
-    if (next && made.length) {
-      QS.preparedCount = made.length;
-      QS.selectedCount = selected;
+    if (next) {
       renderQsNext();
       next.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
@@ -2982,6 +3431,21 @@
   function init() {
     ensureTableScrollRegion();
     ensureFileScrollRegion();
+    wire('job-tool-ledger', () => VCS.workspace.navigateRoute('run-jobs', {
+      source: 'job-tool', resetJobFilters: true,
+    }));
+    wire('local-refresh', reload);
+    wire('jb-reload', reload);
+    wire('local-import', () => VCS.workspace.navigateRoute('prepare-batch', {
+      source: 'local-runner', focusSelector: '#qs-add',
+    }));
+    $('#local-job')?.addEventListener('change', event => {
+      const value = event.target.value;
+      selectLocalJob(value === '' ? null : LocalRun.jobs[Number(value)]);
+    });
+    wire('jobs-show-all', () => VCS.workspace.navigateRoute('run-jobs', {
+      source: 'project-runs', resetJobFilters: true,
+    }));
     wire('jb-submit', doSubmit);
     wire('jb-status', () => runStatus(false));
     wire('jb-status-all', () => runAllStatus(false));
@@ -3018,6 +3482,18 @@
     wire('jl-close', () => liveStop(true));
     { const el = $('#jl-interval'); if (el) el.addEventListener('change', liveSchedule); }
     // 筛选行:变更即重渲
+    const search = $('#jf-search');
+    if (search) {
+      search.addEventListener('input', event => {
+        if (!event.isComposing) renderTable();
+      });
+      search.addEventListener('compositionend', renderTable);
+      wire('jf-clear', () => {
+        search.value = '';
+        renderTable();
+        search.focus();
+      });
+    }
     ['jf-cluster', 'jf-status', 'jf-sort'].forEach(id => {
       const el = $('#' + id);
       if (el) el.addEventListener('change', renderTable);
@@ -3025,9 +3501,13 @@
     // 快速批量提交
     wire('qs-add', qsAdd);
     wire('qs-add-dir', qsAddVaspDir);
+    wire('qs-recheck', qsScan);
+    wire('qs-prepare', () => VCS.workspace.navigateRoute('prepare-batch', {
+      source: 'input-preflight', focusSelector: qsBuildable() ? '#qs-out' : '#qs-add-dir',
+    }));
     wire('qs-clearfiles', () => {
       QS.files = []; QS.scan = null; QS.scanSeq += 1; QS.scanning = false;
-      QS.preparedCount = 0; QS.selectedCount = 0;
+      QS.prepared = []; QS.skipped = 0; QS.consumed = false;
       renderQsFiles(); renderQsPreview(null);
       const next = $('#qs-next'); if (next) next.hidden = true;
     });
@@ -3060,7 +3540,12 @@
       if (r && r.path && $('#qs-out')) $('#qs-out').value = r.path;
     });
     wire('qs-build', qsBuild);
-    wire('qs-go-submit', doSubmit);
+    wire('qs-go-submit', () => {
+      if (!QS.building && preparedSelectionMatches()) return doSubmit();
+    });
+    wire('qs-review', () => VCS.workspace.navigateRoute('run-jobs', {
+      source: 'quick-review', resetJobFilters: true, focusSelector: '#jobs-card',
+    }));
     const qsi = $('#qs-incar');
     if (qsi) qsi.addEventListener('change', qsScan);
     const qsl = $('#qs-filelist');
@@ -3125,23 +3610,33 @@
       if (removed) publishCurrentJobSelection('');
     });
     bindTable();
-    reload();
+    // 首页已有精简台账。首次切换到作业页时再读取详细列表。
+    if (!VCS.workspace) reload();
   }
 
   // 切回作业页时刷新台账；离开任务页会使仍在等待 reload 的旧选择失效。
   document.addEventListener('vcs:page', e => {
     if (!e.detail || e.detail.overlay) return;
-    if (e.detail.page === 'jobs') reload();
+    for (const row of LocalRun.timers.keys()) stopLocalPoll(row);
+    LocalRun.page = e.detail.page === 'jobs' ? e.detail.route : '';
+    if (LocalRun.page !== 'environment-local') selectLocalJob(null);
+    setJobScope(e.detail.page === 'jobs' && e.detail.route === 'project-runs'
+      ? currentWorkspaceProjectId() : null);
+    if (e.detail.page === 'jobs') {
+      renderJobTool();
+      reload();
+    }
     else State.selectionGeneration += 1;
   });
   function invalidateJobSelectionForProject(event) {
     State.selectionGeneration += 1;
     const detail = (event && event.detail) || {};
     const projectId = String(detail.project_id || '').trim();
+    if (State.scopeProjectId !== null) setJobScope(projectId);
     const selectedRows = Array.from(State.selected)
       .map(dir => State.rows.find(row => row.dir === dir)).filter(Boolean);
-    const belongsToProject = projectId && selectedRows.length && selectedRows.every(row =>
-      String(row.project_id || '').trim() === projectId);
+    const belongsToProject = projectId && selectedRows.length &&
+      selectedRows.every(row => !!projectRow(row, projectId));
     if (!belongsToProject) {
       State.selected.clear();
       renderTable();
@@ -3153,6 +3648,7 @@
   document.addEventListener('vcs:project-context', invalidateJobSelectionForProject);
 
   document.addEventListener('vcs:language', () => {
+    renderJobTool();
     ensureTableScrollRegion();
     ensureFileScrollRegion();
     const profile = $('#jobs-profile');
@@ -3180,15 +3676,18 @@
   // 结果导入可能带来只有完整四件套、尚未运行的 CREATED 成员。
   // 进入任务页时按 opaque project_id 精确展开并勾选。
   async function selectCreatedProject(projectId) {
+    const wanted = String(projectId || '').trim();
+    if (!wanted || (State.scopeProjectId !== null && State.scopeProjectId !== wanted)) return 0;
     const selectionGeneration = ++State.selectionGeneration;
     await reload();
-    if (selectionGeneration !== State.selectionGeneration) return 0;
-    const wanted = String(projectId || '').trim();
+    if (selectionGeneration !== State.selectionGeneration || !ledgerIsCurrent()) return 0;
     const rows = State.rows.filter(row => row.state === 'CREATED' && !row.cluster &&
       String(row.project_id || '') === wanted);
+    // 导入流程只选择本次新增项目，不能把此前手勾的其他项目一并带入待提交集合。
+    State.selected.clear();
     rows.forEach(row => State.selected.add(row.dir));
     if (wanted) State.expanded.add('p:id:' + wanted);
-    ['jf-cluster', 'jf-status'].forEach(id => {
+    ['jf-search', 'jf-cluster', 'jf-status'].forEach(id => {
       const filter = $('#' + id);
       if (filter && filter.value) filter.value = '';
     });
@@ -3197,6 +3696,29 @@
       '已勾选 {count} 个待提交作业；请选择服务器后提交',
       '{count} pending jobs selected; choose a server and submit them'));
     return rows.length;
+  }
+
+  // 最近活动只定位，不勾选。等正在进行的刷新结束后，重新核对唯一 ID。
+  async function focusRecent(id) {
+    const route = VCS.workspace && VCS.workspace.current;
+    const pending = State.reloadInFlight;
+    if (pending) await pending.promise;
+    if (!route || VCS.workspace.current !== route || !ledgerIsCurrent()) return false;
+    const matches = State.rows.filter(row => String(row.id || '') === id);
+    if (matches.length !== 1) return false;
+    const row = matches[0];
+    if (!revealSelectedJob(row)) return false;
+    const key = row.project && row.project_id ? 'p:id:' + row.project_id : 's:_single';
+    State.expanded.add(key);
+    renderTable();
+    const card = ensureTableScrollRegion();
+    const target = card && Array.from(card.querySelectorAll('tr[data-dir]'))
+      .find(item => item.dataset.dir === row.dir);
+    if (!target) return false;
+    target.classList.add('job-located');
+    target.scrollIntoView({block:'center', inline:'nearest'});
+    target.focus({preventScroll:true});
+    return true;
   }
 
   async function selectById(id) {
@@ -3210,6 +3732,8 @@
       row = State.rows.find(item => stableJobId(item) === wanted) || null;
     }
     if (selectionGeneration !== State.selectionGeneration) return false;
+    if (!row || State.rows.filter(item => stableJobId(item) === wanted).length !== 1) return false;
+    row = projectRow(row);
     if (!row) return false;
     if (!jobBelongsToWorkspaceProject(row) || !revealSelectedJob(row)) {
       publishJobContextCleared();
@@ -3252,12 +3776,15 @@
   // 供集群页保存与项目导入流程调用。测试 seam 仅在显式 __VCS_TEST__ 环境暴露，
   // 让 Node fake-DOM 回归执行真实状态机而不扩大生产桥接口。
   const publicJobs = { reload, selectCreatedProject, selectById, clearSelection };
+  publicJobs.focusRecent = focusRecent;
   publicJobs.confirmTrajectoryRepair = confirmTrajectoryRepair;
   publicJobs.releaseTrajectoryOwner = releaseTrajectoryOwner;
   if (window.__VCS_TEST__) {
     publicJobs.__test = {
-      State, performReload, renderSelectionTray, renderOperationQueue,
-      renderResourceForecast, estimateSelectedResources, invalidateResourceForecast,
+      State, performReload, renderSelectionTray, renderOperationQueue, visibleRows, groupIsOpen, toggleGroup,
+      setJobScope, selectedDirs, batchCancel, doClean, doRemove, doContinue,
+      QS, qsBuild, qsScan, renderQsNext,
+      renderResourceForecast, estimateSelectedResources, invalidateResourceForecast, batchOutcome,
       withExclusiveOperation, operationTargetRows, operationTargetText,
       issueTrajectoryOwner, trajectoryOwnerRow, releaseTrajectoryOwner,
     };

@@ -113,24 +113,33 @@ class JobsTab(ttk.Frame):
             self.profile_var.set(next(iter(self.profiles)))
         self.tree.delete(*self.tree.get_children())
         self._stale = []          # 失效条目(目录/manifest 没了)不进树,汇总一行
-        for job_dir, m in ledger.load_all():
+        try:
+            entries, unreadable = ledger.read_job_snapshot()
+        except ledger.LedgerProjectionError as exc:
+            self.stale_lbl.configure(text=f'无法读取作业台账，请检查登记文件后刷新。{exc}')
+            return
+        for job_dir, m in entries:
             name = os.path.basename(os.path.normpath(job_dir))
             if m is None:
                 self._stale.append(job_dir)
                 continue
-            state = m.get('state', '?')
+            state = m.get('state')
+            if state not in manifest_mod.VALID_STATES:
+                unreadable += 1
+                continue
             hist = m.get('state_history') or []
-            updated = hist[-1].get('at', '') if hist else m.get('created_at', '')
-            res = m.get('results') or {}
+            updated = (hist[-1].get('at', '') if isinstance(hist, list) and hist
+                       and isinstance(hist[-1], dict) else m.get('created_at', ''))
+            res = m.get('results') if isinstance(m.get('results'), dict) else {}
             energy = res.get('energy_e0_eV', '')
-            dgn = res.get('diagnosis') or {}
+            dgn = res.get('diagnosis') if isinstance(res.get('diagnosis'), dict) else {}
             diag = ''
             if dgn.get('failure_class') and state in ('FAILED', 'UNCONVERGED', 'NEEDS_HUMAN'):
-                diag = dgn['failure_class'] + ('♻可续算' if dgn.get('restartable') else '')
+                diag = str(dgn['failure_class']) + ('♻可续算' if dgn.get('restartable') else '')
             elif state == 'RUNNING':
-                live = res.get('live') or {}
+                live = res.get('live') if isinstance(res.get('live'), dict) else {}
                 if live.get('warning'):
-                    diag = '⚠' + live['warning'][:24]
+                    diag = '⚠' + str(live['warning'])[:24]
                 elif live.get('ionic_steps') is not None:
                     diag = f"{live['ionic_steps']}步" + (
                         f" |F|max={live['fmax']}" if live.get('fmax') else '')
@@ -140,9 +149,12 @@ class JobsTab(ttk.Frame):
                         m.get('cluster') or '', m.get('scheduler_job_id') or '',
                         f'{energy:.4f}' if isinstance(energy, float) else energy,
                         diag, updated))
-        self.stale_lbl.configure(
-            text=(f'⚠ 已隐藏 {len(self._stale)} 个失效条目(目录或 job.yaml 已不存在)'
-                  f'——点「🧹 清理失效条目」一键移出台账' if self._stale else ''))
+        notices = []
+        if unreadable:
+            notices.append(f'{unreadable} 条登记不可读或重复，已保留')
+        if self._stale:
+            notices.append(f'{len(self._stale)} 个条目缺少 job.yaml，可核对后清理')
+        self.stale_lbl.configure(text='。'.join(notices))
 
     def _clean_stale(self):
         stale = getattr(self, '_stale', [])
@@ -152,9 +164,11 @@ class JobsTab(ttk.Frame):
         if messagebox.askyesno('清理失效条目',
                                f'将把 {len(stale)} 个失效条目(目录或 job.yaml 已不存在)移出台账。\n'
                                f'不删除磁盘文件。继续?'):
-            for d in stale:
-                ledger.unregister(d)
-            self.log.write(f'🧹 已清理 {len(stale)} 个失效条目')
+            try:
+                removed = ledger.unregister_many(stale, missing_only=True)
+                self.log.write(f'已移出 {removed} 个失效条目，跳过 {len(stale) - removed} 个。')
+            except (OSError, ValueError, ledger.LedgerProjectionError) as exc:
+                self.log.write(f'清理未完成，请检查台账。{exc}')
             self.reload()
 
     def _selected(self) -> list:
@@ -770,6 +784,8 @@ class JobsTab(ttk.Frame):
     def _remove(self):
         dirs = self._selected()
         if dirs and messagebox.askyesno('移出台账', f'把 {len(dirs)} 个作业移出台账?(不删除磁盘文件)'):
-            for d in dirs:
-                ledger.unregister(d)
+            try:
+                ledger.unregister_many(dirs)
+            except (OSError, ValueError, ledger.LedgerProjectionError) as exc:
+                self.log.write(f'移出未完成，请检查台账。{exc}')
             self.reload()

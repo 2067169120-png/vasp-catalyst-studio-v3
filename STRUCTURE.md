@@ -53,7 +53,15 @@ Windows 辅助入口已归位到职责目录：打包使用
 | `shared/` | 配置、manifest、i18n、场景、凭据和跨层基础类型 |
 | `gui_web/` | 默认 pywebview/Web 工作台：Python API bridge + 离线 HTML/CSS/JS 资产 |
 | `gui/` | legacy Tkinter 四页 GUI；保留兼容，不是默认 Web 工作台 |
-| `cli/` | `vcs` 命令入口（`gui`、`gen` 等子命令） |
+| `cli/` | `vcs` 命令入口，含 `gui`、`gen` 和只读 `status` |
+
+### 工作台重构后的模块边界
+
+- `gui_web/api.py` 组合各业务接口和注入的依赖。`gui_web/bridge/` 按职责实现接口，`services.py` 管理同一会话内的延迟初始化。既有调用的参数与默认值由 `tests/fixtures/web_api_signatures.txt` 约束。
+- `generate/input_bundle.py` 负责输入文件的暂存、逐文件替换与异常回滚。`job_builder.py` 组织构建，`potcar.py` 在读取赝势时收集溯源信息。
+- `cluster/job_operations.py` 管理作业互斥，`job_journal.py` 管理中断恢复，`execution_plan.py` 和 `neb_inputs.py` 分别处理运行计划与 NEB 输入。`batch_ops.py` 编排批量动作，`batch_results.py` 区分已确认结果和待核对状态。
+- `project/project_registry.py` 管理项目登记的并发读写，`cluster/ledger.py` 管理作业目录和登记所有权。两者均保留原有数据格式。
+- `gui_web/assets/finder.js`、`usage.js`、`studio.css` 分别处理快捷搜索、用量明细和工作台公共样式。
 
 `project/` 内的报告路径以 ReportSpec → ReportSnapshot → ValidationResult →
 ReportModel/manifest 为核心；生成工件、科学资格和发布门禁是三个相关但不等价
@@ -62,14 +70,14 @@ ReportModel/manifest 为核心；生成工件、科学资格和发布门禁是�
 跨项目研究浏览器由 `project/research_explorer.py` 生成可重建内存索引、分页查询、服务端
 聚合和独立的 live provenance；`project/research_views.py` 只保存受
 `authority_id + revision` CAS 保护的 filters/sort/axes。Web 组件位于
-`gui_web/assets/research-explorer.js` 与 `.css`，同时挂载在 Home/Project，不改变 32 个语义路由。
+`gui_web/assets/research-explorer.js` 与 `.css`，在 Home 和 Project 共用一次按需加载的查询。
 这些文件都不是项目、作业、验证或冻结报告的事实源。
 
 ## 默认 Web 信息架构
 
 - 7 个一级区域：Home、Project、Prepare、Run、Analyze、Publish、Environment。
-- 32 个语义路由，由 `gui_web/assets/workspace.js` 维护。
-- 11 个普通 workspace 物理页面，加 1 个 AI Assistant 抽屉。
+- 35 个语义路由，由 `gui_web/assets/workspace.js` 维护。
+- 语义路由共指向 12 个工作台页面。`#/analyze/wavefunction` 打开独立波函数工具页，AI Assistant 使用抽屉。
 - 当前项目、模式、引擎、任务、阶段和同步状态由工作区上下文条统一表达。
 
 固定“几页”的旧说法只适用于历史快照；legacy Tk 仍是 Generate、Adsorption

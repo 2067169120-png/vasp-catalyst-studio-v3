@@ -210,17 +210,24 @@
     return !!(VCS.i18n && VCS.i18n.lang === 'en');
   }
 
+  function tr(key, zh, en = zh, params = {}) {
+    return VCS.t(key, params, uiIsEnglish() ? en : zh);
+  }
+
   function labelOf(record, fallback) {
     return String(uiIsEnglish()
       ? (record.label_en || record.label || record.name || fallback)
       : (record.label_zh || record.label || record.name || fallback));
   }
 
-  function normalizeHistory(value) {
-    if (Array.isArray(value)) return value.filter(item => item && typeof item === 'object');
+  function normalizeHistory(value, projectId) {
     const body = plain(value);
-    const rows = body.revisions || body.history || body.items || body.entries || [];
-    return Array.isArray(rows) ? rows.filter(item => item && typeof item === 'object') : [];
+    const wrongProject = record => 'project_id' in record && record.project_id !== projectId;
+    if (wrongProject(body)) return null;
+    const rows = Array.isArray(value) ? value : body.revisions || body.history || body.items || body.entries;
+    if (!Array.isArray(rows) || rows.some(row => plain(row) !== row || wrongProject(row))) return null;
+    const ids = rows.map(insightRevision).filter(Boolean);
+    return new Set(ids).size === ids.length ? rows : null;
   }
 
   function normalizeAccessibility(value) {
@@ -557,7 +564,9 @@
     const catalog = plain(State.catalog);
     replaceOptions($('rw-audience'), catalogRecord(catalog.audiences), spec.audience);
     syncCapabilityControls();
-    const scope = $('rw-scope-project'); if (scope) scope.textContent = State.projectName || State.projectId || '—';
+    const scope = $('rw-scope-project');
+    if (scope) scope.textContent = VCS.workspace?.projectLabels?.().get(State.projectId) ||
+      State.projectName || State.projectId || '—';
     const project = $('rw-project-name');
     if (project) project.textContent = State.projectName
       ? `${State.projectName} · ${State.projectId}` : '当前项目无法解析。';
@@ -812,19 +821,181 @@
     });
   }
 
+  // Filtering only changes visibility. The selectors and verification calls always
+  // use the full, project-bound history, including a baseline hidden by a query.
+  const historyView = { projectId: '', items: [], tools: null };
+
+  function historyElement(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function historyStates() {
+    return {
+      current: tr('report.history.current', '记录当前有效', 'Current record'),
+      stale: tr('report.history.stale', '记录已过期', 'Stale record'),
+      unrecorded: tr('report.history.unrecorded', '已生成，未登记', 'Generated, unrecorded'),
+      unavailable: tr('report.history.unavailable', '记录不可用', 'Unavailable record'),
+    };
+  }
+
+  function filterHistory() {
+    const tools = historyView.tools; if (!tools || tools.bar.hidden) return;
+    const { search, status, count, reset, noMatches } = tools;
+    const terms = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let visible = 0;
+    const numbers = terms.filter(term => /^#\d+$/.test(term)).map(term => Number(term.slice(1)));
+    const words = terms.filter(term => !/^#\d+$/.test(term));
+    historyView.items.forEach(({ row, card, text, state }) => {
+      card.hidden = !!(status.value && state !== status.value) ||
+        !numbers.every(number => revisionNumber(row) === number) ||
+        !words.every(term => text.includes(term));
+      if (!card.hidden) visible += 1;
+    });
+    reset.disabled = !search.value && !status.value;
+    noMatches.hidden = visible > 0;
+    count.textContent = tr('report.history.matches', '显示 {shown} / {total} 条',
+      '{shown} of {total} shown', { shown: visible, total: historyView.items.length });
+  }
+
+  function resetHistoryFilters() {
+    const { search, status } = historyView.tools;
+    search.value = ''; status.value = ''; filterHistory();
+  }
+
+  function renderHistoryTools(box, labels) {
+    if (!box.parentElement) return;
+    if (!historyView.tools) {
+      const bar = historyElement('div', 'rw-history-tools');
+      const search = historyElement('input', 'ipt');
+      search.type = 'search'; search.id = 'rw-history-search';
+      search.autocomplete = 'off'; search.spellcheck = false;
+      const status = historyElement('select', 'ipt'); status.id = 'rw-history-status';
+      const reset = historyElement('button', 'btn quiet');
+      reset.type = 'button'; reset.id = 'rw-history-reset';
+      const count = historyElement('span', 'rw-history-count'); count.id = 'rw-history-count';
+      const baseline = historyElement('span', 'rw-history-baseline'); baseline.id = 'rw-history-baseline';
+      const inspect = historyElement('button', 'btn quiet');
+      inspect.id = 'rw-history-inspect'; inspect.type = 'button';
+      inspect.setAttribute('aria-controls', 'rw-insights');
+      inspect.addEventListener('click', focusInsights);
+      count.setAttribute('role', 'status'); baseline.setAttribute('role', 'status');
+      [search, status].forEach(input => input.setAttribute('aria-controls', box.id));
+      search.addEventListener('input', filterHistory);
+      status.addEventListener('change', filterHistory);
+      reset.addEventListener('click', () => {
+        resetHistoryFilters(); search.focus();
+      });
+      bar.append(search, status, reset, count, baseline, inspect);
+      box.before(bar);
+      historyView.tools = { bar, search, status, reset, count, baseline, inspect };
+    }
+    const { bar, search, status, reset } = historyView.tools;
+    const projectChanged = historyView.projectId !== State.projectId;
+    historyView.projectId = State.projectId;
+    if (projectChanged) { search.value = ''; status.value = ''; }
+    bar.hidden = State.historyStatus !== 'ready' || !State.history.length;
+    // Announce a short match count instead of reading the entire list after each keystroke.
+    box.setAttribute('aria-live', bar.hidden ? 'polite' : 'off');
+    if (bar.hidden) return;
+    search.placeholder = tr('report.history.search', '搜索修订号（如 #12）、预设、ID、日期或哈希',
+      'Search by #12, preset, ID, date or hash');
+    search.setAttribute('aria-label', search.placeholder);
+    status.setAttribute('aria-label', tr('report.history.filter', '冻结记录状态', 'Frozen record status'));
+    const previous = status.value;
+    status.innerHTML = '';
+    const all = tr('report.history.all', '全部记录', 'All records');
+    Object.entries({ '': all, ...labels }).forEach(([value, label]) => {
+      const option = document.createElement('option');
+      option.value = value; option.textContent = label; status.appendChild(option);
+    });
+    status.value = previous;
+    reset.textContent = tr('report.history.reset', '清除筛选', 'Clear filters');
+    historyView.tools.inspect.textContent = tr('report.history.inspect', '前往版本检查', 'Go to revision checks');
+    historyView.tools.noMatches = historyElement('div', 'rw-history-empty',
+      tr('report.history.no_matches', '没有匹配的修订记录。请调整搜索词或清除筛选。',
+        'No matching revisions. Change your search or clear the filters.'));
+    box.appendChild(historyView.tools.noMatches);
+  }
+
+  function historyCard(row, labels) {
+    const card = historyElement('article', 'rw-history-item');
+    const id = insightRevision(row); const state = revisionState(row);
+    card.dataset.revisionId = id; card.dataset.recordState = state;
+    const header = document.createElement('header');
+    const title = historyElement('b', '', revisionTitle(row));
+    const date = row.created_at_utc || row.created_at || row.timestamp;
+    const time = historyElement('time', '', safeText(date,
+      tr('report.history.no_date', '时间未知', 'Unknown date')));
+    header.append(title, time);
+    const evidence = historyElement('div', 'rw-history-evidence');
+    const science = [row.scientific_status, row.scientific_qualification].filter(Boolean).join(' · ');
+    const qualification = historyElement('span', 'rw-history-science', science ||
+      tr('report.insights.unknown_scientific_status', '未知科学状态', 'Unknown scientific status'));
+    if (science) qualification.setAttribute('data-i18n-raw', '');
+    evidence.append(historyElement('span', 'rw-history-state', labels[state]), qualification);
+    const details = historyElement('details', 'rw-history-details');
+    const digest = safeText(row.manifest_sha256, '');
+    details.appendChild(historyElement('summary', '', digest
+      ? tr('report.history.manifest', '清单哈希 · {hash}…', 'Manifest · {hash}…', { hash: digest.slice(0, 12) })
+      : tr('report.insights.missing_manifest_hash', '无 manifest 哈希', 'No manifest hash')));
+    const fields = { report_id: row.report_id, revision_id: id, manifest_sha256: digest,
+      report_model_sha256: row.report_model_sha256 || row.model_sha256,
+      artifact_status: row.artifact_status, recovery_state: row.recovery_state, error: row.error };
+    Object.entries(fields).forEach(([key, value]) => {
+      if (value) details.appendChild(historyElement('code', '', `${key} = ${value}`));
+    });
+    evidence.appendChild(details);
+    const actions = historyElement('div', 'rw-history-actions');
+    const baseline = historyElement('button', 'btn quiet',
+      tr('report.history.set_baseline', '设为基准', 'Set baseline'));
+    const compare = historyElement('button', 'btn',
+      tr('report.history.compare', '与基准比较', 'Compare to baseline'));
+    baseline.type = compare.type = 'button';
+    baseline.dataset.historyAction = 'baseline'; compare.dataset.historyAction = 'compare';
+    [baseline, compare].forEach(button => {
+      button.setAttribute('aria-label', `${button.textContent} · ${title.textContent} · ${id}`);
+      button.addEventListener('click', () => {
+        if (button.disabled || !sameProject(State.projectId) || !State.history.includes(row)) return;
+        const select = button === baseline ? $('rw-diff-left') : $('rw-diff-right');
+        if (select.value !== id) { select.value = id; changeInsightSelection(select.id); }
+        if (button === compare) compareSelectedRevisions();
+      });
+    });
+    compare.setAttribute('aria-describedby', 'rw-history-baseline');
+    actions.append(baseline, compare);
+    card.append(header, evidence, actions);
+    const text = [title.textContent, date, id, row.report_id, row.spec_id, row.spec_sha256,
+      science, row.artifact_status, row.recovery_state, digest, row.report_model_sha256, row.model_sha256]
+      .join(' ').toLowerCase();
+    historyView.items.push({ row, card, state, text, baseline, compare });
+    return card;
+  }
+
   function renderHistory() {
-    const box = $('rw-history-list'); if (!box) return; box.innerHTML = '';
+    const box = $('rw-history-list'); if (!box) return;
+    if (historyView.source !== State.history) {
+      historyView.source = State.history;
+      clearInsights(); State.insightStatus = 'empty';
+    }
+    box.innerHTML = ''; historyView.items = [];
+    const labels = historyStates();
+    renderHistoryTools(box, labels);
     if (State.historyStatus === 'loading') {
-      const loading = document.createElement('div'); loading.className = 'rw-history-empty';
-      loading.textContent = '正在读取版本历史…'; box.appendChild(loading);
+      box.appendChild(historyElement('div', 'rw-history-empty',
+        tr('report.history.loading', '正在读取版本历史…', 'Loading revision history…')));
     } else if (State.historyStatus === 'unavailable') {
-      const unavailable = document.createElement('div'); unavailable.className = 'rw-history-empty unavailable';
-      unavailable.textContent = '版本历史暂时不可用；不能据此判断当前项目没有 revision。';
+      const unavailable = historyElement('div', 'rw-history-empty unavailable',
+        tr('report.history.failed', '版本历史暂时不可用；不能据此判断当前项目没有 revision。',
+          'History is unavailable. The project may still have registered revisions.'));
       if (State.historyError) unavailable.title = State.historyError;
       box.appendChild(unavailable);
     } else if (!State.history.length) {
-      const empty = document.createElement('div'); empty.className = 'rw-history-empty';
-      empty.textContent = '当前项目还没有已登记的报告 revision。'; box.appendChild(empty);
+      box.appendChild(historyElement('div', 'rw-history-empty',
+        tr('report.history.empty', '当前项目还没有已登记的报告 revision。',
+          'This project has no registered report revisions.')));
     } else {
       const wantedRevision = String(State.routeQuery.revision || '');
       const queriedSpec = safeId(State.routeQuery.spec);
@@ -846,50 +1017,38 @@
         ? String(highlightCandidates[0].revision_id ||
           `${highlightCandidates[0].report_id || ''}:${highlightCandidates[0].sequence || ''}`)
         : '';
-      State.history.forEach((raw, index) => {
-        const row = plain(raw); const card = document.createElement('article'); card.className = 'rw-history-item';
-        const revision = row.sequence != null ? row.sequence
-          : row.revision != null ? revisionNumber(row.revision)
-            : row.number != null ? row.number : index + 1;
-        const revisionIdentity = String(row.revision_id || `${row.report_id || ''}:${revision}`);
+      State.history.forEach(row => {
+        const card = historyCard(row, labels);
+        const revisionIdentity = String(row.revision_id || `${row.report_id || ''}:${row.sequence || ''}`);
         if (highlightedRevisionId && revisionIdentity === highlightedRevisionId) {
           card.setAttribute('aria-current', 'true');
         }
         if (row.report_id) card.setAttribute('data-report-id', String(row.report_id));
         if (row.preset_id) card.setAttribute('data-spec-id', String(row.preset_id));
-        const header = document.createElement('header');
-        const title = document.createElement('b'); title.textContent = `Rev. ${revision}`;
-        const time = document.createElement('time'); time.textContent = safeText(row.created_at_utc || row.created_at || row.timestamp, '时间未知');
-        header.append(title, time);
-        const status = document.createElement('p');
-        status.textContent = `${safeText(row.scientific_qualification || row.scientific_status, '未判定')} · ${safeText(row.artifact_status, '产物未知')}`;
-        const hash = document.createElement('code');
-        hash.textContent = safeText(row.report_model_sha256 || row.model_sha256 || row.manifest_sha256, '无模型哈希');
-        card.append(header, status, hash); box.appendChild(card);
+        box.appendChild(card);
       });
+      filterHistory();
     }
-    const compare = $('rw-compare-revision');
-    if (compare) {
-      compare.disabled = State.historyStatus !== 'ready' || State.history.length < 2 || State.insightBusy;
-      compare.title = State.historyStatus === 'unavailable' ? '版本历史当前不可用'
-        : State.history.length < 2 ? '至少需要两个 revision'
-          : VCS.t('report.insights.compare_title', {}, 'Select two revisions and revalidate their scientific differences');
-    }
+    renderInsightOptions(labels);
     renderInsightControls(); renderArchiveControls();
   }
 
   function insightRevision(row) {
-    return String(plain(row).revision_id || '');
+    const id = plain(row).revision_id;
+    return typeof id === 'string' && CAPSULE_TOKEN_RE.test(id) ? id : '';
+  }
+
+  function revisionTitle(row) {
+    const revision = revisionNumber(row) ?? revisionNumber(row.number) ?? '?';
+    return [`Rev. ${revision}`, row.preset_id || row.report_id].filter(Boolean).join(' · ');
   }
 
   function insightRevisionLabel(row) {
-    const record = plain(row);
-    const revision = revisionNumber(record);
-    const scientific = safeText(record.scientific_qualification || record.scientific_status,
-      VCS.t('report.insights.unknown_scientific_status', {}, 'Unknown scientific status'));
-    const hash = String(record.manifest_sha256 || '').slice(0, 12) ||
-      VCS.t('report.insights.missing_manifest_hash', {}, 'No manifest hash');
-    return `Rev. ${revision == null ? '?' : revision} · ${scientific} · ${hash}`;
+    const scientific = safeText(row.scientific_qualification || row.scientific_status,
+      tr('report.insights.unknown_scientific_status', '未知科学状态', 'Unknown scientific status'));
+    const hash = String(row.manifest_sha256 || '').slice(0, 12) ||
+      tr('report.insights.missing_manifest_hash', '无 manifest 哈希', 'No manifest hash');
+    return `${revisionTitle(row)} · ${scientific} · ${hash}`;
   }
 
   function setInsightState(status, message) {
@@ -901,7 +1060,11 @@
       badge.textContent = VCS.t(`report.insights.state.${State.insightStatus}`, {}, State.insightStatus);
     }
     const note = $('rw-insights-note');
-    if (note && message !== undefined) note.textContent = String(message || '');
+    if (note && message !== undefined) {
+      // The static empty-state key must not replace a live response on language change.
+      note.removeAttribute('data-i18n');
+      note.textContent = String(message || '');
+    }
   }
 
   function publishInsightOperation(id, kind, label, status, error = '', route = 'publish-versions') {
@@ -920,50 +1083,137 @@
   function selectedInsightRow(selectId) {
     const select = $(selectId);
     const revisionId = String(select && select.value || '');
-    return State.history.find(row => insightRevision(row) === revisionId) || null;
+    return revisionId && State.history.find(row => insightRevision(row) === revisionId) || null;
+  }
+
+  function revisionState(row) {
+    const record = plain(row);
+    if (record.current === true && record.artifact_status !== 'stale' && insightRevision(record)) {
+      if (record.artifact_status === 'ready') return 'current';
+      if (record.artifact_status === 'generated_unrecorded') return 'unrecorded';
+    }
+    return record.artifact_status === 'stale' ? 'stale' : 'unavailable';
   }
 
   function revisionIsUsable(row) {
-    const record = plain(row);
-    return !!insightRevision(record) && record.current === true && record.artifact_status !== 'stale';
+    // A frozen bundle can pass its audit while its publication marker is pending.
+    // Only the service can revalidate it for a specific operation.
+    return ['current', 'unrecorded'].includes(revisionState(row));
+  }
+
+  function clearInsights({ diff = true, graph = true } = {}) {
+    if (diff) {
+      State.insightDiff = null;
+      const box = $('rw-diff-result'); if (box) box.textContent = '';
+    }
+    if (graph) {
+      State.insightGraph = null;
+      const box = $('rw-graph-result'); if (box) box.textContent = '';
+    }
+    const results = $('rw-insights-results');
+    if (results) results.hidden = !State.insightDiff && !State.insightGraph;
+  }
+
+  function changeInsightSelection(id) {
+    const rightChanged = id === 'rw-diff-right';
+    clearInsights({ graph: rightChanged });
+    State.insightStatus = 'empty';
+    renderInsightControls();
+  }
+
+  function renderInsightOptions(labels) {
+    const left = $('rw-diff-left'); const right = $('rw-diff-right');
+    if (!left || !right) return;
+    const previousLeft = left.value; const previousRight = right.value;
+    [left, right].forEach(select => { select.innerHTML = ''; });
+    const rows = State.history.filter(row => insightRevision(row));
+    rows.forEach(row => {
+      const label = `${labels[revisionState(row)]} · ${insightRevisionLabel(row)}`;
+      [left, right].forEach(select => {
+        const option = document.createElement('option');
+        option.value = insightRevision(row); option.textContent = label;
+        select.appendChild(option);
+      });
+    });
+    const eligible = rows.filter(revisionIsUsable);
+    const target = rows.find(row => insightRevision(row) === previousRight) || eligible[0] || rows[0];
+    const others = eligible.filter(row => row !== target);
+    const baseline = rows.find(row => insightRevision(row) === previousLeft) ||
+      others.find(row => row.report_id === target.report_id) || others[0] || target;
+    left.value = insightRevision(baseline);
+    right.value = insightRevision(target);
+  }
+
+  function syncHistoryActions(left, right, locked) {
+    const compare = $('rw-compare-revision');
+    if (compare) {
+      compare.disabled = locked || !revisionIsUsable(left) || !revisionIsUsable(right) || left === right;
+      compare.textContent = tr('report.history.compare_selected', '比较所选版本', 'Compare selected revisions');
+      compare.title = tr('report.insights.compare_title', '选择两个 revision 并重新校验科学差异',
+        'Select two revisions and revalidate their scientific differences');
+    }
+    if (!historyView.tools) return;
+    const { baseline } = historyView.tools;
+    baseline.textContent = revisionIsUsable(left)
+      ? tr('report.history.baseline', '基准 · {revision}', 'Baseline · {revision}',
+        { revision: insightRevisionLabel(left) })
+      : tr('report.history.pick_baseline', '请选一条可重新校验的记录作为基准。',
+        'Select a record that can be revalidated as the baseline.');
+    historyView.items.forEach(item => {
+      const selected = item.row === left && revisionIsUsable(left);
+      item.baseline.setAttribute('aria-pressed', String(selected));
+      item.baseline.disabled = locked || !revisionIsUsable(item.row);
+      item.compare.disabled = item.baseline.disabled || !revisionIsUsable(left) || selected;
+    });
   }
 
   function renderInsightControls() {
     const left = $('rw-diff-left'); const right = $('rw-diff-right');
     if (!left || !right) return;
-    const previousLeft = left.value; const previousRight = right.value;
-    [left, right].forEach(select => { select.innerHTML = ''; });
-    State.history.forEach(row => {
-      const revisionId = insightRevision(row); if (!revisionId) return;
-      [left, right].forEach(select => {
-        const option = document.createElement('option');
-        option.value = revisionId; option.textContent = insightRevisionLabel(row);
-        if (!revisionIsUsable(row)) option.dataset.stale = 'true';
-        select.appendChild(option);
-      });
-    });
-    const ids = State.history.map(insightRevision).filter(Boolean);
-    left.value = ids.includes(previousLeft) ? previousLeft : (ids[1] || ids[0] || '');
-    right.value = ids.includes(previousRight) ? previousRight : (ids[0] || '');
-    const unavailable = State.historyStatus === 'unavailable';
-    left.disabled = unavailable || !ids.length || State.insightBusy;
-    right.disabled = unavailable || !ids.length || State.insightBusy;
+    const locked = State.historyStatus !== 'ready' || State.insightBusy;
     const leftRow = selectedInsightRow('rw-diff-left');
     const rightRow = selectedInsightRow('rw-diff-right');
-    const stale = (leftRow && !revisionIsUsable(leftRow)) || (rightRow && !revisionIsUsable(rightRow));
+    left.title = leftRow ? [insightRevision(leftRow), leftRow.manifest_sha256].filter(Boolean).join(' · ') : '';
+    right.title = rightRow ? [insightRevision(rightRow), rightRow.manifest_sha256].filter(Boolean).join(' · ') : '';
+    left.disabled = right.disabled = locked || !State.history.some(row => insightRevision(row));
+    syncHistoryActions(leftRow, rightRow, locked);
     const compare = $('rw-load-diff'); const graph = $('rw-load-graph'); const capsule = $('rw-export-capsule');
-    if (compare) compare.disabled = State.insightBusy || ids.length < 2 || !leftRow || !rightRow ||
-      insightRevision(leftRow) === insightRevision(rightRow) || stale;
-    if (graph) graph.disabled = State.insightBusy || !rightRow || !revisionIsUsable(rightRow);
-    if (capsule) capsule.disabled = State.insightBusy || !rightRow || !revisionIsUsable(rightRow);
-    if (State.insightBusy) setInsightState('loading', VCS.t('report.insights.loading', {}, '正在重新校验冻结 revision…'));
-    else if (unavailable) setInsightState('unavailable', State.historyError ||
-      VCS.t('report.insights.unavailable', {}, '版本历史不可用；不能推断为没有 revision。'));
-    else if (!ids.length) setInsightState('empty', VCS.t('report.insights.empty', {}, '至少需要一个已登记 revision；科学差异需要两个。'));
-    else if (stale) setInsightState('stale', VCS.t('report.insights.stale', {}, '所选 revision 已过期或校验失败，检查功能保持阻止。'));
-    else if (State.insightStatus === 'empty' || State.insightStatus === 'stale') {
-      setInsightState('ready', VCS.t('report.insights.ready', {}, '所选 revision 可重新校验。'));
+    if (compare) compare.disabled = locked || !revisionIsUsable(leftRow) || !revisionIsUsable(rightRow) ||
+      leftRow === rightRow;
+    if (graph) graph.disabled = locked || !revisionIsUsable(rightRow);
+    if (capsule) capsule.disabled = locked || !revisionIsUsable(rightRow);
+    if (State.insightBusy || State.historyStatus === 'loading') {
+      setInsightState('loading', VCS.t('report.insights.loading', {}, '正在重新校验冻结 revision…'));
+    } else if (State.historyStatus !== 'ready') {
+      setInsightState('unavailable', State.historyError ||
+        VCS.t('report.insights.unavailable', {}, '版本历史不可用；不能推断为没有 revision。'));
+    } else if (!State.history.length) {
+      setInsightState('empty', VCS.t('report.insights.empty', {}, '至少需要一个已登记 revision；科学差异需要两个。'));
+    } else if (State.insightStatus !== 'empty' && State.insightStatus !== 'loading') {
+      // Preserve the service response. A graph only binds the right revision.
+      setInsightState(State.insightStatus);
+      return;
+    } else if ([leftRow, rightRow].some(row => revisionState(row) === 'unavailable')) {
+      setInsightState('unavailable', tr('report.history.cannot_compare',
+        '所选记录不可用，无法比较。', 'A selected record is unavailable for comparison.'));
+    } else if (!revisionIsUsable(leftRow) || !revisionIsUsable(rightRow)) {
+      setInsightState('stale', VCS.t('report.insights.stale', {}, '所选 revision 已过期或校验失败，检查功能保持阻止。'));
+    } else {
+      setInsightState('ready', leftRow === rightRow
+        ? tr('report.history.choose_two', '请选择两个不同的修订版本进行比较。', 'Select two different revisions to compare.')
+        : VCS.t('report.insights.ready', {}, '所选 revision 可重新校验。'));
     }
+  }
+
+  function focusInsights() {
+    const panel = $('rw-insights'); const heading = $('rw-insights-heading');
+    if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); }
+    if (panel) panel.scrollIntoView({ block: 'start' });
+  }
+
+  function compareSelectedRevisions() {
+    focusInsights();
+    return loadScientificDiff();
   }
 
   function insightResultList(container, rows, emptyText) {
@@ -1022,62 +1272,76 @@
     insightResultList(box, rows, VCS.t('report.insights.graph_empty', {}, '冻结 revision 中没有可显示的节点。'));
   }
 
-  async function loadScientificDiff() {
-    if (State.insightBusy) return false;
-    const left = selectedInsightRow('rw-diff-left'); const right = selectedInsightRow('rw-diff-right');
-    if (!revisionIsUsable(left) || !revisionIsUsable(right) || insightRevision(left) === insightRevision(right)) return false;
-    const projectId = State.projectId; const operationId = `report-diff-${Date.now()}`;
-    publishInsightOperation(operationId, 'report-scientific-diff', 'Report revision scientific diff', 'running');
-    State.insightBusy = true; setInsightState('loading'); renderInsightControls();
-    try {
-      const result = await VCS.call('report_revision_scientific_diff', projectId, insightRevision(left), insightRevision(right));
-      if (projectId !== State.projectId) {
-        publishInsightOperation(operationId, 'report-scientific-diff', 'Report revision scientific diff', 'cancelled');
-        return false;
-      }
-      if (!result || result.ok !== true) throw insightResponseError(result, 'scientific diff unavailable');
-      State.insightDiff = result; renderScientificDiff(result);
-      const results = $('rw-insights-results'); if (results) results.hidden = false;
-      setInsightState('ready', result.changed
-        ? VCS.t('report.insights.diff_changed', {}, '已发现内容或哈希差异。')
-        : VCS.t('report.insights.diff_unchanged', {}, '两版冻结科学内容一致。'));
-      publishInsightOperation(operationId, 'report-scientific-diff', 'Report revision scientific diff', 'succeeded');
-      return true;
-    } catch (error) {
-      const message = error && error.message || String(error);
-      setInsightState(error && error.insightStatus || 'unavailable', message);
-      publishInsightOperation(operationId, 'report-scientific-diff', 'Report revision scientific diff', 'failed', message);
-      return false;
-    } finally { State.insightBusy = false; renderInsightControls(); }
+  function matchesRevision(binding, row, projectId) {
+    return binding && binding.project_id === projectId &&
+      !!row.report_id && binding.report_id === row.report_id &&
+      binding.revision_id === insightRevision(row) &&
+      Number.isSafeInteger(row.sequence) && binding.sequence === row.sequence &&
+      SHA256_RE.test(row.manifest_sha256) && binding.manifest_sha256 === row.manifest_sha256;
   }
 
-  async function loadEvidenceGraph() {
-    if (State.insightBusy) return false;
-    const row = selectedInsightRow('rw-diff-right'); if (!revisionIsUsable(row)) return false;
-    const projectId = State.projectId; const operationId = `report-graph-${Date.now()}`;
-    publishInsightOperation(operationId, 'report-evidence-graph', 'Report evidence graph', 'running');
-    State.insightBusy = true; setInsightState('loading'); renderInsightControls();
+  async function loadRevisionInsight(kind) {
+    const diff = kind === 'diff';
+    const left = selectedInsightRow('rw-diff-left'); const right = selectedInsightRow('rw-diff-right');
+    const projectId = State.projectId; const generation = State.bootstrapGeneration;
+    if (State.insightBusy || State.historyStatus !== 'ready' || !sameProject(projectId) ||
+        !revisionIsUsable(right) || (diff && (!revisionIsUsable(left) || left === right))) return false;
+    const current = () => generation === State.bootstrapGeneration && projectId === State.projectId &&
+      sameProject(projectId) && right === selectedInsightRow('rw-diff-right') &&
+      (!diff || left === selectedInsightRow('rw-diff-left'));
+    const operationId = `report-${kind}-${Date.now()}`;
+    const publish = (status, error) => publishInsightOperation(operationId,
+      diff ? 'report-scientific-diff' : 'report-evidence-graph',
+      diff ? 'Report revision scientific diff' : 'Report evidence graph', status, error);
+    publish('running');
+    clearInsights({ diff, graph: !diff });
+    State.insightBusy = true; renderInsightControls();
     try {
-      const result = await VCS.call('report_evidence_graph', projectId, insightRevision(row));
-      if (projectId !== State.projectId) {
-        publishInsightOperation(operationId, 'report-evidence-graph', 'Report evidence graph', 'cancelled');
-        return false;
+      const result = diff
+        ? await VCS.call('report_revision_scientific_diff', projectId, insightRevision(left), insightRevision(right))
+        : await VCS.call('report_evidence_graph', projectId, insightRevision(right));
+      if (!current()) { publish('cancelled'); return false; }
+      if (!result || result.ok !== true || result.error) {
+        throw insightResponseError(result, tr('report.history.check_failed',
+          '无法重新校验所选记录。', 'Could not revalidate the selected records.'));
       }
-      if (!result || result.ok !== true) throw insightResponseError(result, 'evidence graph unavailable');
-      State.insightGraph = result; renderEvidenceGraph(result);
+      const bound = diff
+        ? result.schema === 'vcstudio.report-scientific-diff/v1' && result.status === 'ready' &&
+          typeof result.changed === 'boolean' && matchesRevision(result.left, left, projectId) &&
+          matchesRevision(result.right, right, projectId)
+        : result.schema === 'vcstudio.report-evidence-graph/v1' && ['ready', 'blocked'].includes(result.status) &&
+          matchesRevision(result.revision, right, projectId);
+      if (!bound || result.project_id !== projectId) {
+        throw insightResponseError(null, tr('report.history.binding_changed',
+          '无法核对项目或修订绑定，已丢弃检查结果。', 'Could not verify the project or revision. Result discarded.'));
+      }
+      if (diff) {
+        renderScientificDiff(result); State.insightDiff = result;
+        setInsightState('ready', result.changed
+          ? VCS.t('report.insights.diff_changed', {}, '已发现内容或哈希差异。')
+          : VCS.t('report.insights.diff_unchanged', {}, '两版冻结科学内容一致。'));
+      } else {
+        renderEvidenceGraph(result); State.insightGraph = result;
+        setInsightState(result.status === 'blocked' ? 'blocked' : 'ready', result.status === 'blocked'
+          ? VCS.t('report.insights.graph_blocked', { count: (result.missing_links || []).length }, '证据图存在 {count} 个缺失链接。')
+          : VCS.t('report.insights.graph_ready', {}, '证据关系已从冻结记录重建。'));
+      }
       const results = $('rw-insights-results'); if (results) results.hidden = false;
-      setInsightState(result.status === 'blocked' ? 'blocked' : 'ready', result.status === 'blocked'
-        ? VCS.t('report.insights.graph_blocked', { count: (result.missing_links || []).length }, '证据图存在 {count} 个缺失链接。')
-        : VCS.t('report.insights.graph_ready', {}, '证据关系已从冻结记录重建。'));
-      publishInsightOperation(operationId, 'report-evidence-graph', 'Report evidence graph', 'succeeded');
-      return true;
+      publish('succeeded'); return true;
     } catch (error) {
+      if (!current()) { publish('cancelled'); return false; }
       const message = error && error.message || String(error);
       setInsightState(error && error.insightStatus || 'unavailable', message);
-      publishInsightOperation(operationId, 'report-evidence-graph', 'Report evidence graph', 'failed', message);
-      return false;
-    } finally { State.insightBusy = false; renderInsightControls(); }
+      publish('failed', message); return false;
+    } finally {
+      if (generation === State.bootstrapGeneration) {
+        State.insightBusy = false; renderInsightControls();
+      }
+    }
   }
+
+  function loadScientificDiff() { return loadRevisionInsight('diff'); }
+  function loadEvidenceGraph() { return loadRevisionInsight('graph'); }
 
   function capsuleToken(value) {
     const text = String(value || '').trim();
@@ -1885,7 +2149,7 @@
         !specCapabilitiesSatisfied() || State.publishBusy;
       publishButton.textContent = State.publishBusy ? '正在生成…' : '生成所选格式';
     }
-    if (pick) pick.disabled = State.publishBusy;
+    if (pick) pick.disabled = State.publishBusy || State.bootstrapBusy || !State.spec;
     if (open) open.disabled = true;
     const discard = $('rw-discard-draft'); const key = draftKey();
     const hasDraft = !!(key && VCS.workspace && VCS.workspace.drafts &&
@@ -1893,7 +2157,8 @@
     if (discard) discard.disabled = State.publishBusy || State.bootstrapBusy || !hasDraft;
     const form = $('rw-spec-form');
     if (form) {
-      form.setAttribute('aria-busy', State.previewBusy || State.publishBusy ? 'true' : 'false');
+      form.hidden = !State.spec || State.bootstrapBusy;
+      form.setAttribute('aria-busy', State.bootstrapBusy || State.previewBusy || State.publishBusy ? 'true' : 'false');
       form.querySelectorAll('input, select, textarea').forEach(control => {
         if (State.publishBusy) control.disabled = true;
         else if (control.hasAttribute('data-capability-available')) {
@@ -1969,6 +2234,7 @@
     const intent = State.pendingIntent;
     if (!intent || !State.spec) return false;
     State.pendingIntent = null;
+    if (intent.projectId && intent.projectId !== State.projectId) return false;
     let changed = false;
     if (Array.isArray(intent.formats) && intent.formats.length) {
       const formats = intent.formats.filter(format => FORMAT_ORDER.includes(format) &&
@@ -1998,11 +2264,13 @@
       if (generation !== State.bootstrapGeneration || !sameProject(projectId)) {
         return { status: 'stale', revisions: [], error: '' };
       }
-      if (!result || result.ok === false || result.error) {
+      const revisions = normalizeHistory(result, projectId);
+      if (!revisions || result.ok === false || result.error) {
         return { status: 'unavailable', revisions: [],
-          error: String(result && result.error || '版本历史接口没有返回有效结果') };
+          error: String(result && result.error || tr('report.history.invalid',
+            '版本历史接口没有返回有效结果', 'Invalid revision history response.')) };
       }
-      return { status: 'ready', revisions: normalizeHistory(result), error: '' };
+      return { status: 'ready', revisions, error: '' };
     } catch (error) {
       return { status: 'unavailable', revisions: [],
         error: String(error && error.message || error) };
@@ -2012,29 +2280,21 @@
   async function loadBootstrap(presetId = null, options = {}) {
     const project = currentProject();
     const projectId = projectIdentity(project);
-    if (!projectId) {
-      State.spec = null; State.preview = null;
-      State.history = []; State.historyStatus = 'unavailable';
-      State.historyError = '当前报告路由没有可解析的项目上下文';
-      State.outputDestinationToken = ''; State.outputDisplayName = ''; State.outputProjectId = '';
-      State.capsuleGeneration += 1; clearCapsuleTransaction();
-      resetArchiveState();
-      const output = $('rw-output-path');
-      if (output) output.textContent = '发布时尚未选择目录';
-      showAlert(tr('legacy.dynamic.report_workbench.0012', '当前项目无法解析。'));
-      setOperation('无法加载报告工作台。', 'bad'); renderHistory(); renderActions(); return false;
-    }
     const projectChanged = projectId !== State.projectId;
-    if (projectChanged) {
+    if (projectChanged || !projectId) {
       State.outputDestinationToken = ''; State.outputDisplayName = ''; State.outputProjectId = '';
       const output = $('rw-output-path');
       if (output) output.textContent = '发布时尚未选择目录';
     }
+    if (State.previewTimer) clearTimeout(State.previewTimer);
+    State.previewTimer = null;
     State.projectId = projectId;
-    State.projectName = String(project.name || project.display_name || projectId);
+    State.projectName = String(project?.name || project?.display_name || projectId);
     const generation = ++State.bootstrapGeneration;
     State.previewGeneration += 1; State.publishGeneration += 1;
-    State.bootstrapBusy = true; State.previewBusy = false; State.publishBusy = false;
+    State.bootstrapBusy = !!projectId; State.previewBusy = false; State.publishBusy = false;
+    State.spec = null; State.bootstrap = null; State.catalog = null;
+    State.capabilityReady = false; State.capabilities = Object.create(null);
     State.preview = null; State.lastPublish = null; State.publishedPreviewId = '';
     State.history = []; State.historyStatus = 'loading'; State.historyError = '';
     State.formatStates = Object.create(null); State.dirty = true;
@@ -2042,6 +2302,21 @@
     State.insightDiff = null; State.insightGraph = null;
     State.capsuleGeneration += 1; clearCapsuleTransaction();
     resetArchiveState();
+    // 异步请求发出前先撤下旧项目的全部预览和状态。失败时也不能留下可见的旧证据。
+    const heading = $('rw-project-name');
+    if (heading) heading.textContent = projectId
+      ? `${State.projectName} · ${projectId}` : '当前项目无法解析。';
+    const scope = $('rw-scope-project');
+    if (scope) scope.textContent = State.projectName || '—';
+    const preset = $('rw-meta-preset');
+    if (preset) preset.textContent = '—';
+    renderPreview(null);
+    if (!projectId) {
+      State.historyStatus = 'unavailable';
+      State.historyError = '当前报告路由没有可解析的项目上下文';
+      showAlert(tr('legacy.dynamic.report_workbench.0012', '当前项目无法解析。', 'Cannot resolve the current project.'));
+      setOperation('无法加载报告工作台。', 'bad'); renderHistory(); renderActions(); return false;
+    }
     showAlert(''); setOperation('正在读取版本化预设、格式能力与报告状态…', 'busy');
     renderHistory(); renderActions();
     try {
@@ -2087,6 +2362,7 @@
       State.appliedMode = ['si', 'draftpack'].includes(State.mode) ? State.mode : 'report';
       State.loadedSpecQuery = String(options.explicitSpecQuery || '');
       State.bootstrapBusy = false;
+      renderActions();
       if (!selectedFormatsAreAvailable()) {
         showAlert('没有至少一种经服务端明确确认可用的输出格式；预览和发布保持阻止。');
         setOperation('格式能力检查未通过。', 'bad'); renderActions(); return false;
@@ -2104,6 +2380,9 @@
     } catch (error) {
       if (generation !== State.bootstrapGeneration) return false;
       State.bootstrapBusy = false; State.spec = null; State.capabilityReady = false;
+      State.bootstrap = null; State.catalog = null;
+      State.capabilities = Object.create(null);
+      renderPreview(null);
       State.history = []; State.historyStatus = 'unavailable';
       State.historyError = String(error && error.message || error);
       showAlert(error && error.message || String(error));
@@ -2279,23 +2558,11 @@
         revision: revisionText, status: statusText,
       }, '报告已发布{revision}；{status}'));
       VCS.toast('报告 revision 已生成');
-      try {
-        const history = await VCS.call('report_workbench_history', projectId);
-        if (generation === State.publishGeneration && sameProject(projectId)) {
-          if (history && history.ok !== false && !history.error) {
-            State.history = normalizeHistory(history); State.historyStatus = 'ready'; State.historyError = '';
-          } else {
-            State.history = []; State.historyStatus = 'unavailable';
-            State.historyError = String(history && history.error || '版本历史接口没有返回有效结果');
-          }
-          renderHistory();
-        }
-      } catch (historyError) {
-        if (generation === State.publishGeneration && sameProject(projectId)) {
-          State.history = []; State.historyStatus = 'unavailable';
-          State.historyError = String(historyError && historyError.message || historyError);
-          renderHistory();
-        }
+      const history = await fetchHistory(projectId, State.bootstrapGeneration);
+      if (generation === State.publishGeneration && sameProject(projectId) && history.status !== 'stale') {
+        State.history = history.revisions; State.historyStatus = history.status;
+        State.historyError = history.error;
+        renderHistory();
       }
       renderActions(); return true;
     } catch (error) {
@@ -2358,7 +2625,16 @@
 
   function applyModeFocus() {
     if (State.mode === 'versions') {
-      const heading = $('rw-history-heading'); if (heading) heading.focus({ preventScroll: true });
+      const target = historyView.items.find(item => item.card.getAttribute('aria-current') === 'true');
+      if (target) {
+        if (target.card.hidden) resetHistoryFilters();
+        target.card.scrollIntoView({ block: 'nearest' });
+      }
+      const heading = $('rw-history-heading');
+      if (heading) {
+        heading.focus({ preventScroll: true });
+        heading.scrollIntoView({ block: 'start' });
+      }
     } else if (State.mode === 'export' || State.mode === 'draftpack') activateStep('export');
     else if (State.mode === 'si') activateStep('outline');
   }
@@ -2375,6 +2651,7 @@
     if (routeGeneration !== State.routeGeneration) return false;
     const refreshed = currentProject(); const id = projectIdentity(refreshed);
     if (!id || !refreshed) {
+      await loadBootstrap();
       showAlert('当前项目尚未加载。请从全局项目栏选择项目后重试。');
       setOperation('等待项目上下文。', 'bad'); return;
     }
@@ -2407,6 +2684,7 @@
       return Promise.resolve({ ok: false, missingProject: true });
     }
     State.pendingIntent = {
+      projectId,
       mode: String(intent.mode || 'report'),
       formats: Array.isArray(intent.formats) ? intent.formats.slice() : [],
       comparisonProjectIds: Array.isArray(intent.comparisonProjectIds)
@@ -2425,12 +2703,17 @@
   function scheduleWorkbenchEntry(intent = {}) {
     // VCS.activatePage emits vcs:page and the semantic router emits vcs:route in the same
     // navigation. Coalesce both notifications so one user entry creates one bootstrap/preview.
+    // 工作区在下一帧发出含完整查询的路由。页面事件先到，不能先用默认预设另建预览。
+    if (VCS.workspace?.navigateRoute && (intent.route || intent.source === 'workspace-project')) {
+      return;
+    }
     pendingWorkbenchEntry = Object.assign({}, pendingWorkbenchEntry || {}, plain(intent));
     if (workbenchEntryTimer !== null) return;
     workbenchEntryTimer = setTimeout(() => {
       const entry = pendingWorkbenchEntry || {};
       pendingWorkbenchEntry = null;
       workbenchEntryTimer = null;
+      if ($('page-report-workbench')?.hidden) return;
       enterWorkbench(entry);
     }, 0);
   }
@@ -2461,10 +2744,8 @@
     const discard = $('rw-discard-draft');
     if (discard) discard.addEventListener('click', () => discardDraft({ reload: true }));
     const openOutput = $('rw-open-output'); if (openOutput) openOutput.disabled = true;
-    const compare = $('rw-compare-revision'); if (compare) compare.addEventListener('click', () => {
-      const panel = $('rw-insights'); if (panel) panel.scrollIntoView({ block: 'start', behavior: 'smooth' });
-      loadScientificDiff();
-    });
+    const compare = $('rw-compare-revision');
+    if (compare) compare.addEventListener('click', compareSelectedRevisions);
     const diffButton = $('rw-load-diff'); if (diffButton) diffButton.addEventListener('click', loadScientificDiff);
     const graphButton = $('rw-load-graph'); if (graphButton) graphButton.addEventListener('click', loadEvidenceGraph);
     const capsuleButton = $('rw-export-capsule'); if (capsuleButton) capsuleButton.addEventListener('click', exportInsightCapsule);
@@ -2485,9 +2766,8 @@
       VCS.navigate(target.dataset.insightRoute, { source: 'report-evidence-graph' });
     });
     ['rw-diff-left', 'rw-diff-right'].forEach(id => {
-      const select = $(id); if (select) select.addEventListener('change', () => {
-        State.insightStatus = 'empty'; renderInsightControls();
-      });
+      const select = $(id);
+      if (select) select.addEventListener('change', () => changeInsightSelection(id));
     });
     document.addEventListener('vcs:page', event => {
       if (event.detail && event.detail.page === 'report-workbench') {
@@ -2506,7 +2786,6 @@
     document.addEventListener('vcs:language', () => {
       if (State.spec) renderSpec();
       renderPreview(State.preview); renderHistory(); renderFormatStates();
-      renderInsightControls(); renderArchiveControls();
     });
     document.addEventListener('vcs:report-workbench-discard-draft', event => {
       const detail = plain(event.detail);

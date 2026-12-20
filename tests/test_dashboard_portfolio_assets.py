@@ -44,11 +44,12 @@ const document = {
 };
 const routeCalls = [];
 let releaseCalls = null;
+let snapshotCalls = 0;
+let failSnapshot = false;
+let failProfiles = false;
+let lastProfiles;
 const bridgeResponses = {
-  list_jobs: { jobs: [], stale: [], error: null },
-  proj_list: { projects: [], error: null },
   list_profiles: { profiles: [], error: null },
-  campaign_list: { available: false, campaigns: [] },
   pipeline_runtime_status: { state: {}, error: null },
 };
 const VCS = {
@@ -59,16 +60,31 @@ const VCS = {
     },
   },
   call: async method => {
+    if (method === 'dashboard_snapshot') snapshotCalls += 1;
     if (releaseCalls) await releaseCalls;
-    if (method === 'pipeline_status') return globalThis.pipelineResponse;
-    return bridgeResponses[method] || {};
+    if (method === 'list_profiles' && failProfiles) throw new Error('profile transport offline');
+    if (method === 'dashboard_snapshot') {
+      if (failSnapshot) throw new Error('private transport diagnostic');
+      return {
+        jobs: {total: 10, stale: 2, counts: {running: 4, queued: 1, done: 3, need: 2},
+          recent: [{name:'job<1>', state:'DONE', updated:'2026-05-31'}]},
+        projects: {total: 4}, pipeline: globalThis.pipelineResponse,
+        campaigns: { available: false, campaigns: [] },
+        overview: { jobs_30d: 9, campaign_estimated_spent: 25, used_core_hours_30d: 7 },
+      };
+    }
+    assert.ok(method in bridgeResponses, 'unexpected bridge call ' + method);
+    return bridgeResponses[method];
   },
+  refreshNavFoot(result) { lastProfiles = result; },
+  pill: state => '<b>' + state + '</b>',
   navigate: async (page, options) => { routeCalls.push([page, options]); return { ok: true }; },
   t: (_key, params, fallback) => String(fallback || '').replace(/{([A-Za-z0-9_]+)}/g,
     (match, name) => Object.prototype.hasOwnProperty.call(params || {}, name)
       ? String(params[name]) : match),
   esc: value => String(value == null ? '' : value)
-    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;'),
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;').replaceAll("'", '&#39;'),
   elementBadge: () => '',
 };
 const window = { __VCS_TEST__: true };
@@ -184,6 +200,15 @@ globalThis.pipelineResponse = {
   assert.doesNotMatch(html, /data-portfolio-count=|>0<|0 \/ /,
     'an error must not be rendered as zero projects or zero counts');
 
+  hooks.renderPipeline([
+    {project_id:'project-a', name:'Pt', stage:'submit', stage_index:1, total:2, done:0},
+    {project_id:'project-b', name:'Pt', stage:'analysis', stage_index:4, total:2, done:2},
+  ], null);
+  html = elements['db-pipeline'].innerHTML;
+  assert.match(html, /data-pipeline-route="project-runs" data-project-id="project-a"/);
+  assert.match(html, /data-pipeline-route="project-overview" data-project-id="project-b"/);
+  assert.doesNotMatch(html, /data-goto="jobs"/, 'avoid falling back to global jobs');
+
   await hooks.navigatePortfolio('project-workflow');
   await hooks.navigatePortfolio('run-jobs', 'need');
   await hooks.navigatePortfolio('publish-report');
@@ -193,16 +218,49 @@ globalThis.pipelineResponse = {
   assert.ok(routeCalls.every(call => call[1].source === 'dashboard-portfolio'));
 
   let release;
+  for (const id of ['db-nums', 'db-recent', 'db-todo', 'db-stats', 'db-error']) {
+    elements[id] = fakeElement(id);
+  }
   releaseCalls = new Promise(resolve => { release = resolve; });
   globalThis.pipelineResponse = degraded;
   const pending = window.Dashboard.refresh();
+  const concurrent = window.Dashboard.refresh();
   assert.match(elements['db-pipeline'].innerHTML, /data-state="loading"/,
     'refresh must publish loading before bridge calls settle');
   release();
-  await pending;
+  await Promise.all([pending, concurrent]);
+  assert.equal(snapshotCalls, 1, 'same-turn refresh events must share one snapshot');
+  assert.equal(lastProfiles, bridgeResponses.list_profiles, 'reuse the cluster list');
+  assert.match(elements['db-nums'].innerHTML, /<b>4<\/b>/);
+  assert.match(elements['db-recent'].innerHTML, /job&lt;1&gt;/);
+  assert.match(elements['db-todo'].innerHTML, /2 个失效/);
   assert.match(elements['db-pipeline'].innerHTML, /data-state="degraded"/);
   assert.equal((elements['db-pipeline'].innerHTML.match(/<small> \/ 4<\/small>/g) || []).length, 5,
     'refresh must forward the server denominator and degraded state');
+  releaseCalls = new Promise(resolve => { release = resolve; });
+  const older = window.Dashboard.refresh();
+  await Promise.resolve();
+  assert.equal(snapshotCalls, 2);
+  const newer = window.Dashboard.refresh();
+  const newest = window.Dashboard.refresh();
+  release();
+  await Promise.all([older, newer, newest]);
+  assert.equal(snapshotCalls, 3, 'events while reading should queue one last refresh');
+  failProfiles = true;
+  await window.Dashboard.refresh();
+  assert.match(elements['db-pipeline'].innerHTML, /data-state="degraded"/);
+  assert.doesNotMatch(elements['db-todo'].innerHTML, /尚未配置集群/);
+  failProfiles = false;
+  failSnapshot = true;
+  await window.Dashboard.refresh();
+  assert.match(elements['db-pipeline'].innerHTML, /data-state="unavailable"/);
+  assert.doesNotMatch(elements['db-nums'].innerHTML, /<b>0<\/b>/);
+  assert.doesNotMatch(elements['db-recent'].innerHTML, /还没有纳管/);
+  assert.doesNotMatch(elements['db-error'].textContent, /private transport diagnostic/);
+  assert.ok(!elements['db-error'].hidden);
+  failSnapshot = false;
+  await window.Dashboard.refresh();
+  assert.match(elements['db-nums'].innerHTML, /<b>4<\/b>/);
   process.stdout.write('ok\n');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """,

@@ -21,6 +21,7 @@
     variants: null,
     chatSession: null, chatMessages: [], chatAttachments: [],
     chatSelected: new Set(), chatBusy: false, outboundGeneration: 0,
+    chatGeneration: 0, chatLoading: false, projectGeneration: 0,
   };
 
   function leafVal(leaf) {
@@ -47,12 +48,23 @@
   // ── 对话式助手:持久会话 + 明确勾选附件 + 本地限定命令 ──
   function setChatBusy(value) {
     State.chatBusy = !!value;
+    syncChatControls();
+  }
+
+  function syncChatControls() {
     const send = $('ai-chat-send'), stop = $('ai-chat-stop'), input = $('ai-chat-input');
     const preview = $('ai-chat-preview-outbound');
-    if (send) send.disabled = State.chatBusy;
+    const pending = State.chatBusy || State.chatLoading;
+    if (send) send.disabled = pending;
     if (stop) stop.disabled = !State.chatBusy;
     if (input) input.disabled = State.chatBusy;
-    if (preview) preview.disabled = State.chatBusy;
+    if (preview) preview.disabled = pending;
+    const selector = $('ai-chat-session');
+    if (selector) selector.disabled = State.chatBusy;
+    for (const id of ['ai-chat-new', 'ai-chat-attach']) {
+      const button = $(id);
+      if (button) button.disabled = pending;
+    }
   }
 
   function invalidateOutboundPreview() {
@@ -62,7 +74,7 @@
   }
 
   async function previewChatOutbound() {
-    if (State.chatBusy) return;
+    if (State.chatBusy || State.chatLoading) return;
     if (!State.chatSession) await newChat();
     const input = $('ai-chat-input');
     const text = (input && input.value.trim()) || '';
@@ -161,10 +173,37 @@
     }).join('');
   }
 
+  function beginChatLoad() {
+    State.chatLoading = true;
+    invalidateOutboundPreview();
+    syncChatControls();
+    return ++State.chatGeneration;
+  }
+
+  function endChatLoad(generation) {
+    if (generation !== State.chatGeneration) return false;
+    State.chatLoading = false;
+    syncChatControls();
+    return true;
+  }
+
+  async function readChat(method, ...args) {
+    try { return await VCS.call(method, ...args); }
+    catch (_) { return null; }
+  }
+
   async function loadChatHistory(sessionId, clearSelection) {
     if (!sessionId) return;
-    if (clearSelection) State.chatSelected = new Set();
-    const r = await VCS.call('ai_chat_history', sessionId);
+    const generation = beginChatLoad();
+    if (clearSelection) {
+      State.chatSelected.clear();
+      State.chatMessages = [];
+      State.chatAttachments = [];
+      State.chatSession = null;
+      renderChat();
+    }
+    const r = await readChat('ai_chat_history', sessionId);
+    if (!endChatLoad(generation)) return;
     if (!r || r.ok === false || r.error) {
       VCS.log(tr('runtime.ai.chat.history_failed', {
         error: (r && r.error) || tr(
@@ -183,8 +222,11 @@
   }
 
   async function loadChatSessions(createIfEmpty) {
-    let r = await VCS.call('ai_chat_sessions');
-    if (!r || r.ok === false || r.error) {
+    const generation = beginChatLoad();
+    const r = await readChat('ai_chat_sessions');
+    if (generation !== State.chatGeneration) return;
+    if (!r || r.ok === false || r.error || !Array.isArray(r.sessions)) {
+      endChatLoad(generation);
       VCS.log(tr('runtime.ai.chat.sessions_failed', {
         error: (r && r.error) || tr(
           'runtime.ai.common.unknown_error', {}, '未知错误', 'Unknown error'),
@@ -193,10 +235,12 @@
     }
     let sessions = r.sessions || [];
     if (!sessions.length && createIfEmpty) {
-      const made = await VCS.call('ai_chat_new', tr(
+      const made = await readChat('ai_chat_new', tr(
         'runtime.ai.chat.default_title', {}, '材料计算对话',
         'Materials-computation conversation'));
-      if (!made || made.ok === false || made.error) {
+      if (generation !== State.chatGeneration) return;
+      if (!made || made.ok === false || made.error || !made.session || !made.session.id) {
+        endChatLoad(generation);
         VCS.log(tr('runtime.ai.chat.create_failed', {
           error: (made && made.error) || tr(
             'runtime.ai.common.unknown_error', {}, '未知错误', 'Unknown error'),
@@ -205,6 +249,7 @@
       }
       sessions = [made.session];
     }
+    endChatLoad(generation);
     const select = $('ai-chat-session');
     if (!select) return;
     const wanted = sessions.some(item => item.id === State.chatSession)
@@ -220,10 +265,13 @@
   }
 
   async function newChat() {
-    const r = await VCS.call('ai_chat_new', tr(
+    if (State.chatBusy || State.chatLoading) return;
+    const generation = beginChatLoad();
+    const r = await readChat('ai_chat_new', tr(
       'runtime.ai.chat.default_title', {}, '材料计算对话',
       'Materials-computation conversation'));
-    if (!r || r.ok === false || r.error) {
+    if (!endChatLoad(generation)) return;
+    if (!r || r.ok === false || r.error || !r.session || !r.session.id) {
       VCS.log(tr('runtime.ai.chat.create_failed', {
         error: (r && r.error) || tr(
           'runtime.ai.common.unknown_error', {}, '未知错误', 'Unknown error'),
@@ -232,14 +280,22 @@
     }
     State.chatSession = r.session.id;
     State.chatSelected = new Set();
+    State.chatAttachments = [];
+    State.chatMessages = [];
+    invalidateOutboundPreview();
+    renderChat();
     await loadChatSessions(false);
     const input = $('ai-chat-input'); if (input) input.focus();
   }
 
   async function attachChatFiles() {
+    if (State.chatBusy || State.chatLoading) return;
     if (!State.chatSession) { await newChat(); }
     if (!State.chatSession) return;
+    const session = State.chatSession;
+    const generation = State.chatGeneration;
     const picked = await VCS.call('pick_files', 'chat');
+    if (generation !== State.chatGeneration || session !== State.chatSession) return;
     if (!picked || picked.error) {
       VCS.log(tr('runtime.ai.chat.pick_attachment_failed', {
         error: (picked && picked.error) || tr(
@@ -248,7 +304,8 @@
       return;
     }
     if (!(picked.paths || []).length) return;
-    const r = await VCS.call('ai_chat_attach', State.chatSession, picked.paths);
+    const r = await VCS.call('ai_chat_attach', session, picked.paths);
+    if (generation !== State.chatGeneration || session !== State.chatSession) return;
     if (!r) {
       VCS.log(tr('runtime.ai.chat.import_no_response', {},
         '附件导入失败:后端没有返回结果',
@@ -270,7 +327,7 @@
   }
 
   async function sendChat() {
-    if (State.chatBusy) return;
+    if (State.chatBusy || State.chatLoading) return;
     if (!State.chatSession) { await newChat(); }
     const input = $('ai-chat-input');
     const text = (input && input.value.trim()) || '';
@@ -296,7 +353,6 @@
       }
     } finally {
       setChatBusy(false);
-      await loadChatHistory(State.chatSession, false);
       await loadChatSessions(false);
     }
   }
@@ -791,12 +847,16 @@
   }
 
   async function loadProjects() {
+    const generation = ++State.projectGeneration;
     const r = await VCS.call('proj_list');
+    if (generation !== State.projectGeneration) return;
     const projs = ((r && r.projects) || []).filter(p => String(p.project_id || '').trim());
+    const labels = VCS.workspace?.projectLabels?.(projs);
     const opts = `<option value="">${VCS.esc(tr(
       'runtime.ai.projects.select', {}, '(选项目)', '(Select project)',
     ))}</option>` +
-      projs.map(p => `<option value="${VCS.esc(p.project_id)}">${VCS.esc(p.name || p.project_id)}</option>`).join('');
+      projs.map(p => `<option data-i18n-raw value="${VCS.esc(p.project_id)}">` +
+        VCS.esc(labels?.get(p.project_id) || p.name || p.project_id) + '</option>').join('');
     ['ai-cmp-project', 'ai-ms-project'].forEach(id => {
       const s = $(id);
       if (!s) return;
@@ -854,9 +914,6 @@
     if (auto) auto.addEventListener('change', () => {
       const w = $('ai-autowarn'); if (w) w.hidden = !auto.checked;
     });
-    refreshGuide();
-    loadProjects();
-    loadChatSessions(true);
     document.addEventListener('vcs:language', () => {
       renderChat();
       if (State.spec) renderSpec();
@@ -866,12 +923,15 @@
   }
 
   document.addEventListener('vcs:page', e => {
-    if (e.detail && e.detail.page === 'ai') { init(); refreshGuide(); loadProjects(); }
+    if (!e.detail || e.detail.page !== 'ai') return;
+    init();
+    refreshGuide();
+    loadProjects();
+    if (!State.chatSession && !State.chatLoading) loadChatSessions(true);
   });
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-  else init();
 
   window.AIAssistant = { reload: () => {
+    if (!inited || State.chatBusy || State.chatLoading) return;
     refreshGuide(); loadChatSessions(false);
   } };
   if (window.__VCS_TEST__) {

@@ -66,6 +66,10 @@
     profiles: [],     // list_profiles 返回；一站式提交资源选择
     importRows: [],   // 本地结果扫描候选(前端只持有修正值;commit 时后端会重新验证)
     importResult: null,
+    importGeneration: 0,
+    importSource: '',
+    importPhase: 'idle', // idle | scanning | review | saving | complete | unconfirmed
+    importDefaults: { name:'', root:'' },
     preparedLis: null, // {projectId,fingerprint,name,submitted}:生成成功后复用，安全重试提交
     preparedConflictHint: null,
     methodCheck: null,
@@ -92,7 +96,11 @@
     batchReportBusy: false,
     candidateEvaluationGeneration: 0,
     candidateEvaluation: null,
+    deltaGeneration: 0,
     deltaResult: null,
+    projectEpoch: 0,
+    projectListUnavailable: false,
+    projectExcludedCount: 0,
     reportDiagnostic: false,
     reportBusy: false,
     reportCapabilities: initialReportCapabilities(),
@@ -126,6 +134,10 @@
 
   function projectId(project) {
     return rawProjectId(project);
+  }
+
+  function projectLabels() {
+    return VCS.workspace?.projectLabels?.(State.projects);
   }
 
   function withoutProjectLocators(record) {
@@ -254,12 +266,76 @@
     return identity;
   }
 
+  function projectNextStep(project) {
+    if (project.pipeline_needs_human) return tr('project.overview.attention', {},
+      '有作业需要人工检查。请先查看作业状态和诊断信息。', 'Some jobs need attention. Check their status and diagnostics.');
+    if (project.pipeline_stage === 'submit') return tr('project.overview.submit', {},
+      '已生成输入文件。请核对待提交作业和计算资源。', 'Inputs are ready. Review jobs and resources before submission.');
+    if (project.pipeline_stage === 'monitor' || project.pipeline_stage === 'recover') {
+      return tr('project.overview.monitor', {},
+        '查看作业进度，核对运行、排队和续算状态。', 'Check running, queued and restarted jobs.');
+    }
+    if (project.scientific_stale || project.artifact_status === 'stale') {
+      return tr('project.overview.stale', {}, '报告依据已有变化，请重新核对结果和报告版本。',
+        'Report evidence has changed. Recheck the results and report revision.');
+    }
+    if (project.publication_gate_status === 'blocked' || project.scientific_status === 'diagnostic') {
+      return tr('project.overview.blocked', {},
+        '最终报告仍受限制。请在结果和报告中核对缺失的证据。', 'Final reporting is blocked. Review missing evidence in results and reports.');
+    }
+    if (project.pipeline_stage === 'report_done') return tr('project.overview.report', {},
+      '已有报告文件。请在报告工作台核对版本和发布条件。', 'Report files exist. Check the revision and release criteria in Report Workbench.');
+    if (!project.n_members && referenceSpecies(project).length) {
+      return tr('project.overview.reference', {}, '参考能项目。可在新建吸附计算时选择这些参考物种。',
+        'Reference library. Select these species when preparing an adsorption calculation.');
+    }
+    return tr('project.overview.check', {}, '核对成员状态与计算结果。作业完成数不代表科学验证已通过。',
+      'Review member status and results. Completed jobs still require scientific validation.');
+  }
+
+  function renderProjectOverview(project) {
+    const panel = $('pj-overview');
+    if (!panel) return;
+    panel.hidden = !project;
+    $('pj-overview-name').textContent = project
+      ? projectLabels()?.get(projectId(project)) || project.name ||
+        tr('runtime.project.performprojectreload.text_6b1efca7fc', {}, '(未命名)', '(Unnamed)')
+      : '';
+    const hint = $('pj-overview-next');
+    hint.textContent = project ? projectNextStep(project) : '';
+    hint.classList.toggle('warn', !!project && (
+      project.pipeline_needs_human || project.scientific_stale ||
+      project.artifact_status === 'stale' || project.publication_gate_status === 'blocked'));
+    const progress = $('pj-progress');
+    const total = project && project.n_members;
+    const done = project && project.n_done;
+    const known = Number.isSafeInteger(total) && total > 0 &&
+      Number.isSafeInteger(done) && done >= 0 && done <= total;
+    progress.hidden = !known;
+    progress.max = known ? total : 1;
+    progress.value = known ? done : 0;
+    const memberProgress = !project ? '' : known
+      ? tr('project.overview.completed', { done, total }, '已完成 {done} / {total} 个成员作业',
+        '{done} / {total} member jobs complete')
+      : total === 0 ? tr('project.overview.empty', {}, '暂无成员作业', 'No member jobs')
+        : tr('project.overview.unknown', {}, '进度暂不可用', 'Progress unavailable');
+    const standalone = Number(project?.n_standalone || 0);
+    const extra = standalone > 0 ? tr('project.overview.standalone', {count:standalone},
+      '{count} 个独立作业', '{count} standalone jobs') : '';
+    $('pj-progress-label').textContent = [total || !extra ? memberProgress : '', extra].filter(Boolean).join(' · ');
+    const jobs = $('pj-overview-jobs');
+    const workspace = VCS.workspace;
+    if (jobs) jobs.hidden = !(workspace && workspace.routes && workspace.routeIsAvailable &&
+      workspace.routeIsAvailable(workspace.routes['project-runs']));
+  }
+
   function updateProjectHub() {
     const page = $('page-project');
     const hub = $('project-empty-hub');
     const lifecycle = $('pj-lifecycle-card');
     const project = currentProjectRecord();
     const hasProject = !!project;
+    renderProjectOverview(project);
     const lifecycleIdentity = syncLifecycleProjectIdentity(project);
     const explicit = !!State.explicitWorkflow;
     if (page) page.classList.toggle('project-neutral', !hasProject && !explicit);
@@ -554,17 +630,6 @@
     }
   }
 
-  function publicProject(project) {
-    if (!project) return null;
-    const total = Math.max(0, Number(project.n_members || 0) || 0);
-    const done = Math.max(0, Number(project.n_done || 0) || 0);
-    return {
-      project_id: projectId(project),
-      name: String(project.name || ''),
-      counts: { members: total, done, pending: Math.max(0, total - done) },
-    };
-  }
-
   const LIS_MUTABLE_CONTROLS = [
     'lis-reference', 'lis-input-dir', 'pj-incar', 'pj-incar-btn',
     'pj-slab', 'pj-slab-btn', 'pj-cfg-add', 'pj-cfg-dir',
@@ -643,11 +708,9 @@
   function setAccordionOpen(id, wanted) {
     const card = $(id);
     if (!card) return;
-    const open = card.dataset.open === '1';
-    if (open !== wanted) {
-      const head = card.querySelector(':scope > .acc-h');
-      if (head) head.click();
-    }
+    if (VCS.ui?.setAccordionOpen?.(card, wanted, true)) return;
+    card.setAttribute('data-open', wanted ? '1' : '0');
+    card.querySelector(':scope > .acc-h > .acc-toggle')?.setAttribute('aria-expanded', String(wanted));
   }
 
   function scrollToCard(id) {
@@ -708,7 +771,9 @@
       if (resultButton) resultButton.textContent = tr("runtime.project.updatejourney.text_351eaa7d8f", {}, '检查 ΔE 并生成报告', 'Check ΔE and generate report');
       setJourneyPrimary('ads-route-results');
     } else if (State.workflowSubmitted) {
-      if (status) status.textContent = tr("runtime.project.updatejourney.text_91412ec3b3", {}, '整组任务已提交，自动托管正在监控、续算和下载关键结果。请保持软件运行。', 'All tasks in the group were submitted. Autopilot is monitoring them, continuing eligible calculations, and downloading key results. Keep the application running.');
+      if (status) status.textContent = tr("runtime.project.updatejourney.text_91412ec3b3", {},
+        '项目有作业正在排队、运行或等待恢复。请在项目运行页核对进度。',
+        'Project jobs are queued, running or awaiting recovery. Check progress in Project runs.');
       const newButton = $('ads-route-new');
       if (newButton) newButton.textContent = tr("runtime.project.updatejourney.text_184c5eb9c2", {}, '查看任务进度', 'View task progress');
       setJourneyPrimary('ads-route-new');
@@ -744,10 +809,7 @@
     await reloadProjects();
     const sel = $('pj-select');
     const hit = State.projects.find(p => projectId(p) === String(projectIdValue || ''));
-    if (sel && hit) {
-      sel.value = projectId(hit);
-      restoreWorkflowState(hit);
-    }
+    if (sel && hit && State.currentProjectId !== projectId(hit)) applyProjectSelection(hit);
     updateProjectSummary();
     setAccordionOpen('pj-results-card', true);
     scrollToCard('pj-results-card');
@@ -1011,10 +1073,15 @@
     if (!body || !empty) return;
     const visible = State.importRows.filter(rowMatches);
     const groups = [];
+    const byKey = new Map();
     visible.forEach(row => {
       const key = `${row.role}:${row.species || '未识别'}`;
-      let group = groups.find(item => item.key === key);
-      if (!group) { group = { key, role: row.role, species: row.species || tr("runtime.project.renderimportrows.text_6ea09ad378", {}, '未识别', 'Unidentified'), rows: [] }; groups.push(group); }
+      let group = byKey.get(key);
+      if (!group) {
+        group = { key, role: row.role, species: row.species || tr("runtime.project.renderimportrows.text_6ea09ad378", {}, '未识别', 'Unidentified'), rows: [] };
+        byKey.set(key, group);
+        groups.push(group);
+      }
       group.rows.push(row);
     });
     groups.sort((left, right) => left.key.localeCompare(right.key));
@@ -1163,7 +1230,13 @@
         ? tr("runtime.project.updateimportcommit.text_aa3ceaf4b3", { value1: (gate.selected.length), value2: (gate.clean), value3: (gate.configs), value4: (gate.molecules), value5: (gate.standalone) }, `将导入 {value1} 个结果（清洁表面 {value2}、吸附构型 {value3}、分子参考 {value4}、独立结果 {value5}）`, 'Import {value1} results (clean surfaces {value2}, adsorption configurations {value3}, molecular references {value4}, standalone results {value5})')
         : gate.issue;
     }
-    if (button) button.disabled = !gate.ok || !name || !root;
+    if (State.importPhase === 'complete' && note) {
+      note.textContent = tr('project.import.saved', {},
+        '该批次已导入。再次导入前，请重新检查源文件夹。',
+        'This batch was imported. Check the source folder again before starting another import.');
+    }
+    if (button) button.disabled = !gate.ok || !name || !root ||
+      State.importPhase !== 'review' || State.importSource !== val('pj-import-source');
     persistImportDraftReference();
   }
 
@@ -1179,13 +1252,13 @@
   function updateImportDraftAction() {
     const button = $('pj-import-cancel');
     const drafts = importDrafts();
-    if (button) button.disabled = !(drafts && drafts.load(IMPORT_DRAFT_ID));
+    if (button) button.disabled = State.importPhase === 'saving' || !(drafts && drafts.load(IMPORT_DRAFT_ID));
   }
 
   function persistImportDraftReference() {
     const drafts = importDrafts();
     if (!drafts) return false;
-    if (!hasImportDraftContent()) {
+    if (!hasImportDraftContent() || State.importPhase === 'complete') {
       if (drafts.load(IMPORT_DRAFT_ID)) drafts.remove(IMPORT_DRAFT_ID);
       updateImportDraftAction();
       return false;
@@ -1206,9 +1279,10 @@
   }
 
   function discardImportDraft() {
+    if (State.importPhase === 'saving') return;
+    resetImportReview();
     clearImportDraftReference();
-    State.importRows = [];
-    State.importResult = null;
+    State.importDefaults = {name:'', root:''};
     ['pj-import-source', 'pj-import-name', 'pj-import-root', 'pj-import-search'].forEach(
       id => setVal(id, ''));
     if ($('pj-import-filter')) $('pj-import-filter').value = 'attention';
@@ -1250,7 +1324,9 @@
   }
 
   async function chooseImportSource() {
+    const generation = State.importGeneration;
     const r = await VCS.call('pick_dir');
+    if (generation !== State.importGeneration || State.importPhase === 'saving') return;
     if (r && r.error) {
       VCS.log(tr("runtime.project.chooseimportsource.text_88689b28ee", {}, '选择结果文件夹失败:', 'Failed to select results folder:') + r.error, 'failc');
       showImportProblem(tr("runtime.project.chooseimportsource.text_715116e131", {}, '没有选中结果文件夹', 'No results folder was selected'), tr("runtime.project.chooseimportsource.text_52c91b302d", {}, '重新点击“选择整个文件夹”；应选择包含多个计算子目录的上层文件夹。', 'Select Choose entire folder again and choose a parent folder that contains multiple calculation subdirectories.'));
@@ -1259,18 +1335,39 @@
     if (!r || !r.path) return;
     showImportProblem('', '');
     setVal('pj-import-source', r.path);
-    if (!val('pj-import-name')) setVal('pj-import-name', pathBase(r.path));
-    if (!val('pj-import-root')) setVal('pj-import-root', pathParent(r.path));
     await scanImport();
   }
 
+  function resetImportReview() {
+    State.importGeneration += 1;
+    State.importPhase = 'idle';
+    State.importRows = [];
+    State.importResult = null;
+    State.importSource = '';
+    const scan = $('pj-import-scan');
+    if (scan) {
+      scan.disabled = false;
+      scan.textContent = tr("runtime.project.scanimport.text_20089c4224", {}, '重新检查', 'Check again');
+    }
+    if ($('pj-import-review')) $('pj-import-review').hidden = true;
+    if ($('pj-import-done')) $('pj-import-done').hidden = true;
+    if ($('pj-import-commit')) $('pj-import-commit').disabled = true;
+    showImportProblem('', '');
+    setImportStep(1);
+  }
+
   async function scanImport() {
+    if (State.importPhase === 'saving') return;
+    resetImportReview();
     const source = val('pj-import-source');
     if (!source) {
       showImportProblem(tr("runtime.project.scanimport.text_70d0a50069", {}, '尚未选择结果根文件夹', 'No results root folder has been selected'), tr("runtime.project.scanimport.text_d8ddead88b", {}, '点击“选择整个文件夹”，选择包含 OUTCAR / OSZICAR 等结果的上层目录。', 'Select Choose entire folder and choose the parent folder containing OUTCAR, OSZICAR, or other result files.'));
       VCS.toast(tr("runtime.project.scanimport.text_1df4aff6b5", {}, '请先选择包含计算结果的根文件夹', 'Select the root folder containing calculation results first'), 'fail');
       return;
     }
+    const generation = State.importGeneration;
+    State.importPhase = 'scanning';
+    const current = () => generation === State.importGeneration && source === val('pj-import-source');
     // Folder pickers assign values programmatically and therefore do not emit
     // an input event.  Record the safe resume marker before validation so a
     // failed/interrupted scan still leaves a truthful entry point.
@@ -1284,8 +1381,10 @@
     VCS.log(tr("runtime.project.scanimport.text_c99805cbc9", {}, '正在检查本地结果:', 'Checking local results:') + source + '…');
     showImportProblem('', '');
     try {
-      const r = await VCS.call('proj_import_scan', source);
-      if (!r || r.ok === false || r.error) {
+      const r = await VCS.call('proj_import_scan', source).catch(() => null);
+      if (!current()) return;
+      if (!r || r.ok !== true || r.error || !Array.isArray(r.candidates)) {
+        State.importPhase = 'idle';
         VCS.log(tr("runtime.project.scanimport.text_a6d0abed72", {}, '结果检查失败:', 'Result validation failed:') + ((r && r.error) || tr("runtime.project.scanimport.text_bd5e21c357", {}, '未知错误', 'Unknown error')), 'failc');
         showImportProblem(tr("runtime.project.scanimport.text_0ed65668a2", {}, '结果检查未完成：', 'Result validation did not complete:') + ((r && r.error) || tr("runtime.project.scanimport.text_bd5e21c357", {}, '未知错误', 'Unknown error')),
           tr("runtime.project.scanimport.text_a62b9f427c", {}, '确认目录仍可访问，并选择含 OUTCAR、OSZICAR 或 vasprun.xml 的上层文件夹后重新检查。', 'Confirm that the directory is still accessible, select a parent folder containing OUTCAR, OSZICAR, or vasprun.xml, and check again.'));
@@ -1293,10 +1392,16 @@
         setImportStep(1);
         return;
       }
+      State.importPhase = 'review';
+      State.importSource = source;
       State.importResult = r;
       State.importRows = (r.candidates || []).map(normalizeImportCandidate);
-      setVal('pj-import-name', r.suggested_name || val('pj-import-name') || pathBase(source));
-      setVal('pj-import-root', r.suggested_out_root || val('pj-import-root') || pathParent(source));
+      const defaults = {name:r.suggested_name || pathBase(source), root:r.suggested_out_root || pathParent(source)};
+      for (const key of ['name','root']) {
+        const id = 'pj-import-' + key;
+        if (!val(id) || val(id) === State.importDefaults[key]) setVal(id, defaults[key]);
+      }
+      State.importDefaults = defaults;
       if (review) review.hidden = false;
       setImportStep(3);
       const n = importCounts();
@@ -1312,7 +1417,10 @@
         VCS.toast(tr("runtime.project.scanimport.text_0eeedf5208", {}, '没有发现可识别的 VASP 结果，请确认选择的是上层根文件夹', 'No recognizable VASP results were found; confirm that you selected the parent root folder'), 'fail');
       }
     } finally {
-      if (button) { button.disabled = false; button.textContent = tr("runtime.project.scanimport.text_20089c4224", {}, '重新检查', 'Check again'); }
+      if (button && generation === State.importGeneration) {
+        button.disabled = false;
+        button.textContent = tr("runtime.project.scanimport.text_20089c4224", {}, '重新检查', 'Check again');
+      }
     }
   }
 
@@ -1341,16 +1449,37 @@
   }
 
   async function commitImport() {
+    if (State.importPhase !== 'review' || State.importSource !== val('pj-import-source')) return;
     const gate = importMethodGate();
     const source = val('pj-import-source'), root = val('pj-import-root');
     const name = val('pj-import-name');
     if (!gate.ok || !source || !root || !name) { updateImportCommit(); return; }
+    State.importPhase = 'saving';
+    const selection = State.projectSelectionGeneration;
+    const epoch = State.projectEpoch;
+    const inputs = ['pj-import-source', 'pj-import-source-btn', 'pj-import-scan'].map($).filter(Boolean);
+    inputs.forEach(input => { input.disabled = true; });
+    const review = $('pj-import-review');
+    if (review) review.inert = true;
+    updateImportDraftAction();
+    showImportProblem('', '');
     const button = $('pj-import-commit');
     if (button) { button.disabled = true; button.textContent = tr("runtime.project.commitimport.text_d14fcc9562", {}, '正在导入并复核…', 'Importing and revalidating…'); }
     VCS.log(tr("runtime.project.commitimport.text_9988c46628", { value1: (gate.selected.length), value2: (name) }, `正在导入 {value1} 个本地结果并建立项目「{value2}」…`, 'Importing {value1} local results and creating project “{value2}”…'));
     try {
-      const r = await VCS.call('proj_import_commit', source, root, name, importSelections());
-      if (!r || r.ok === false || r.error) {
+      const r = await VCS.call('proj_import_commit', source, root, name, importSelections()).catch(() => null);
+      if (!r || r.unconfirmed || (r.ok !== false && (r.ok !== true || r.error ||
+          !projectIdFrom(r) || r.imported_count !== gate.selected.length))) {
+        State.importPhase = 'unconfirmed';
+        showImportProblem(tr('project.import.unknown', {},
+          '无法确认本次导入是否完整。', 'The import could not be confirmed.'),
+        tr('project.import.check_before_retry', {},
+          '先检查目标文件夹和项目列表，避免重复导入。确认后重新扫描源文件夹。',
+          'Check the destination and project list before retrying. Then scan the source folder again.'));
+        return;
+      }
+      if (r.ok === false) {
+        State.importPhase = 'review';
         VCS.log(tr("runtime.project.commitimport.text_b79a0db205", {}, '导入失败:', 'Import failed:') + ((r && r.error) || tr("runtime.project.commitimport.text_bd5e21c357", {}, '未知错误', 'Unknown error')), 'failc');
         showImportProblem(tr("runtime.project.commitimport.text_bc45eb83a8", {}, '导入未完成：', 'Import did not complete:') + ((r && r.error) || tr("runtime.project.commitimport.text_bd5e21c357", {}, '未知错误', 'Unknown error')),
           tr("runtime.project.commitimport.text_2fb54d1268", {}, '按黄色/红色条目的“下一步”修正；若目标项目已存在，请更换项目名或保存位置后重试。', 'Follow Next on each yellow/red item. If the target project already exists, use a different project name or save location, then try again.'));
@@ -1360,31 +1489,47 @@
       }
       // The project was durably created.  Follow-up analysis/report refreshes
       // may still fail independently, but this import draft is complete.
+      State.importPhase = 'complete';
       clearImportDraftReference();
       textList(r.warnings).forEach(x => VCS.log(x, 'warnc'));
       showImportProblem('', '');
       const createdProjectId = projectIdFrom(r);
       const createdProjectName = projectNameFrom(r, name);
       VCS.log(tr("runtime.project.commitimport.text_54912ff73c", {}, '本地结果已建立吸附能项目:', 'Local results created an adsorption-energy project:') + createdProjectName, 'okc');
-      if (r.auto_report && r.auto_report.ok) {
-        const files = (r.auto_report.files || [r.auto_report.file]).filter(Boolean);
-        VCS.log((r.auto_report_reason ? tr("runtime.project.commitimport.text_7dd8c823cf", {}, '诊断报告', 'Diagnostic report') : tr("runtime.project.commitimport.text_2c48c34392", {}, '最终报告', 'Final report')) +
-          tr("runtime.project.commitimport.text_20271719ff", {}, '已自动生成:', 'Generated automatically:') + files.join('；'), r.auto_report_reason ? 'warnc' : 'okc');
+      if (r.auto_report?.ok === true && !r.auto_report.error) {
+        const report = r.auto_report;
+        const files = Array.isArray(report.files) ? report.files
+          : Object.values(report.files || {file:report.file}).filter(Boolean);
+        const final = !r.auto_report_reason && report.scientific_status === 'final' &&
+          (!report.kind || report.kind === 'final');
+        VCS.log((final ? tr("runtime.project.commitimport.text_2c48c34392", {}, '最终报告', 'Final report')
+          : tr("runtime.project.commitimport.text_7dd8c823cf", {}, '诊断报告', 'Diagnostic report')) +
+          ' · ' + tr("runtime.project.commitimport.text_20271719ff", {}, '已自动生成:', 'Generated automatically:') +
+          files.join('；'), final ? 'okc' : 'warnc');
       } else if (r.auto_report && r.auto_report.error) {
         VCS.log(tr("runtime.project.commitimport.text_7ca522b3d8", {}, '项目已导入，但自动报告暂未生成:', 'The project was imported, but the automatic report has not been generated yet:') + r.auto_report.error, 'warnc');
       }
       if (window.Jobs && typeof window.Jobs.reload === 'function') window.Jobs.reload();
+      if (selection !== State.projectSelectionGeneration || epoch !== State.projectEpoch) return;
       await reloadProjects();
+      if (selection !== State.projectSelectionGeneration || epoch !== State.projectEpoch) return;
       const sel = $('pj-select');
       const hit = State.projects.find(p => projectId(p) === createdProjectId);
-      if (sel && hit) {
-        applyProjectSelection(hit);
+      if (!sel || !hit || State.projectListUnavailable) {
+        VCS.toast(tr('project.overview.import_reload', {},
+          '已导入项目，暂时无法读取新项目。请刷新项目列表后查看结果。',
+          'Import completed. Refresh the project list to load the new results.'), 'warn');
+        return;
       }
+      if (VCS.workspace?.requestProjectSwitch) {
+        const switched = await VCS.workspace.requestProjectSwitch(createdProjectId, () => applyProjectSelection(hit));
+        if (!switched) return;
+      } else applyProjectSelection(hit);
       // 建好项目后立即刷新 ΔE；后端已在全 DONE 时自动生成最终或诊断报告。
+      const importEpoch = State.projectEpoch;
       const deltaResult = await delta();
+      if (State.projectEpoch !== importEpoch || State.deltaResult !== deltaResult) return;
       const deltaRows = (deltaResult && deltaResult.rows) || [];
-      const deltaMethodBlocked = String(deltaResult && deltaResult.method_consistency &&
-        deltaResult.method_consistency.status || '').toLowerCase() === 'incompatible';
       const isAdsorption = gate.clean > 0 && gate.configs > 0;
       const hasIncompleteDelta = isAdsorption &&
         (!deltaRows.length || deltaRows.some(row => row.delta_e == null));
@@ -1393,7 +1538,8 @@
       // A molecule-reference-only import is a reusable reference library, not an
       // adsorption project with a reportable data point.  Keep the report action
       // locked until both clean slab and at least one config are present.
-      const reportReady = isAdsorption && !hasNeedsHuman && !hasIncompleteDelta && !deltaMethodBlocked;
+      const reportReady = isAdsorption && !hasNeedsHuman && !hasIncompleteDelta &&
+        finalDeltaReady(deltaResult);
       const referenceOnly = gate.molecules > 0 && !isAdsorption;
       const startWithReferences = () => startLiS(createdProjectId);
       const openCreatedJobs = () => openImportedCreatedJobs(createdProjectId);
@@ -1407,26 +1553,31 @@
       }
       VCS.toast(createdCount ? tr("runtime.project.commitimport.text_2b2c2ce317", { value1: (createdCount) }, `已导入；{value1} 个四件套作业等待提交`, 'Imported; {value1} four-file input-set jobs are awaiting submission')
         : referenceOnly ? tr("runtime.project.commitimport.text_a27eb0bb92", {}, 'Li-S 参考能库已建立，可以开始新的吸附计算', 'The Li-S reference-energy library is ready; you can start a new adsorption calculation')
-        : reportReady ? tr("runtime.project.commitimport.text_4bf2b58f2f", {}, '结果与 ΔE 已载入，报告将自动生成', 'Results and ΔE have been loaded; the report will be generated automatically')
-          : tr("runtime.project.commitimport.text_ec0fd5f48a", {}, '结果已导入；将生成诊断报告并列出缺项', 'Results imported; a diagnostic report will list the missing items'));
+        : reportReady ? tr("runtime.project.commitimport.text_4bf2b58f2f", {}, '结果与 ΔE 已载入，可在报告工作台核对发布条件。', 'Results and ΔE are loaded. Review release criteria in Report Workbench.')
+          : tr("runtime.project.commitimport.text_ec0fd5f48a", {}, '已导入结果，请核对报告所需的证据。', 'Results imported. Review the evidence required for reporting.'));
       if (typeof VCS.nextStep === 'function') {
         VCS.nextStep({
           title: tr("runtime.project.commitimport.text_fc6573fc58", {}, '结果导入完成', 'Result import complete'),
           message: tr("runtime.project.commitimport.text_6bb19d80e7", { value1: (gate.selected.length), value2: createdProjectName }, `已导入 {value1} 个条目并建立项目「{value2}」。`, 'Imported {value1} entries and created project “{value2}”.'),
           detail: createdCount
-            ? tr("runtime.project.commitimport.text_ebac0f1205", { value1: (createdCount) }, `其中 {value1} 个只有完整四件套、尚未运行。下一步到任务页选择服务器、核数和墙时后提交。`, '{value1} entries contain complete four-file input sets but have not run. Next, select a server, core count, and wall time on Jobs, then submit them.')
+            ? tr('project.import.pending_detail', {count:createdCount},
+              '有 {count} 个作业只有输入文件，尚未运行。下一步只会勾选这些作业，提交前可核对集群和资源。',
+              '{count} jobs have inputs only. The next step selects them for review. Check the cluster and resources before submission.')
             : referenceOnly
             ? tr("runtime.project.commitimport.text_67dbb52494", {}, '这些已收敛的 Li-S 能量已加入参考库。下一步只需选择固定 INCAR、clean slab 和 adsorption 结构。', 'These converged Li-S energies were added to the reference library. Next, select a fixed INCAR, clean slab, and adsorption structures.')
             : reportReady
-            ? tr("runtime.project.commitimport.text_d09ad2cc9a", {}, 'ΔE 已自动计算并显示在本页；最终报告将自动生成，也可立即打开报告入口。', 'ΔE was calculated automatically and is shown on this page. The final report will be generated automatically, and you can open the report entry now.')
-            : tr("runtime.project.commitimport.text_b4e2289f9f", {}, 'ΔE 表已自动刷新；系统将生成诊断报告并列出缺角色、缺能量或待确认结果。', 'The ΔE table was refreshed automatically. A diagnostic report will list missing roles, missing energies, and results awaiting confirmation.'),
-          primaryLabel: createdCount ? tr("runtime.project.commitimport.text_4fb032f671", { value1: (createdCount) }, `提交 {value1} 个待运行作业`, 'Submit {value1} jobs awaiting execution')
+            ? tr("runtime.project.commitimport.text_d09ad2cc9a", {}, '已计算本次导入的 ΔE。可在报告工作台查看报告状态并选择导出格式。', 'ΔE is available for this import. Check the report status and choose export formats in Report Workbench.')
+            : tr("runtime.project.commitimport.text_b4e2289f9f", {}, '请核对角色、能量、方法和收敛状态。诊断报告会列出仍需处理的问题。', 'Check roles, energies, methods and convergence. A diagnostic report can list outstanding issues.'),
+          primaryLabel: createdCount ? pendingJobsLabel(createdCount)
             : referenceOnly ? tr("runtime.project.commitimport.text_3f87e40b80", {}, '用这些参考能开始吸附计算', 'Start an adsorption calculation with these reference energies')
             : reportReady ? tr("runtime.project.commitimport.text_0fc5feb884", {}, '查看或立即生成报告', 'View or generate the report now') : tr("runtime.project.commitimport.text_328e3082d0", {}, '查看 ΔE 缺项', 'View missing ΔE items'),
           stayLabel: createdCount ? tr("runtime.project.commitimport.text_ac1637dfd4", {}, '先检查待提交成员', 'Inspect members awaiting submission first')
             : referenceOnly ? tr("runtime.project.commitimport.text_18f5b251ea", {}, '先检查参考能清单', 'Inspect the reference-energy list first') : tr("runtime.project.commitimport.text_56344b9d82", {}, '先检查导入清单', 'Inspect the import list first'),
           onPrimary: createdCount ? openCreatedJobs
-            : referenceOnly ? startWithReferences : reportReady ? report : () => {
+            : referenceOnly ? startWithReferences : reportReady ? () => {
+              if (State.projectEpoch === importEpoch) return openReportWorkbench('report');
+            } : () => {
+            if (State.projectEpoch !== importEpoch) return;
             const table = $('pj-table');
             if (table && typeof table.scrollIntoView === 'function') {
               table.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1435,12 +1586,21 @@
         });
       }
     } finally {
-      if (button) { button.textContent = tr("runtime.project.commitimport.text_46487dd941", {}, '导入所选结果并建立项目', 'Import selected results and create project'); updateImportCommit(); }
+      inputs.forEach(input => { input.disabled = false; });
+      if (review) review.inert = false;
+      if (State.importPhase === 'saving') State.importPhase = 'unconfirmed';
+      if (button) button.textContent = tr("runtime.project.commitimport.text_46487dd941", {}, '导入所选结果并建立项目', 'Import selected results and create project');
+      updateImportCommit();
     }
   }
 
+  function pendingJobsLabel(count) {
+    return tr('project.import.review_pending', {count},
+      '核对待提交作业（{count}）', 'Review pending jobs ({count})');
+  }
+
   async function openImportedCreatedJobs(projectIdValue) {
-    const out = await VCS.navigate('jobs', { source: 'import-created-inputs' });
+    const out = await openProjectRuns(projectIdValue, 'import-created-inputs');
     if (!out.ok) return;
     if (window.Jobs && typeof window.Jobs.selectCreatedProject === 'function') {
       const selected = await window.Jobs.selectCreatedProject(projectIdValue);
@@ -1463,22 +1623,23 @@
           : referenceOnly ? tr('runtime.project.showimportdone.references_ready', {},
             'Li-S 参考能库已就绪。', 'The Li-S reference-energy library is ready.')
             : reportReady ? tr('runtime.project.showimportdone.delta_ready', {},
-              'ΔE 已显示在下方，最终报告将自动生成。',
-              'ΔE is shown below; the final report will be generated automatically.')
+              'ΔE 已显示在下方，可在报告工作台查看生成条件。',
+              'ΔE is shown below. Check report readiness in Report Workbench.')
               : tr('runtime.project.showimportdone.diagnostic_pending', {},
-                '将自动生成诊断报告并列出下方 ΔE 缺项。',
-                'A diagnostic report will be generated automatically and list the missing ΔE items below.'),
+                '请查看下方结果，补齐报告所需的证据。',
+                'Review the results below for missing evidence.'),
       }, `共 {value1} 个条目。{value2}`, '{value1} entries in total. {value2}') +
       '<div class="actions">' + (referenceOnly ? ''
         : tr("runtime.project.showimportdone.text_fee5e6543c", {}, '<button class="btn" type="button" data-next="delta">重新计算 ΔE</button>', '<button class="btn" type="button" data-next="delta">Recalculate ΔE</button>')) +
-      (createdCount ? tr("runtime.project.showimportdone.text_f662cf0125", { value1: (createdCount) }, `<button class="btn primary" type="button" data-next="submit-created">提交 {value1} 个待运行作业</button>`, '<button class="btn primary" type="button" data-next="submit-created">Submit {value1} jobs awaiting execution</button>') : '') +
+      (createdCount ? '<button class="btn primary" type="button" data-next="submit-created">' +
+        VCS.esc(pendingJobsLabel(createdCount)) + '</button>' : '') +
       (hasSpeciesReferences
         ? tr("runtime.project.showimportdone.text_76283c0e5f", {}, '<button class="btn primary" type="button" data-next="lis">用这些参考能开始吸附计算</button>', '<button class="btn primary" type="button" data-next="lis">Start an adsorption calculation with these reference energies</button>') : '') +
       (referenceOnly ? '' : tr("runtime.project.showimportdone.text_ca078ec46f", {
         value1: reportReady ? '' : ' disabled title="' + tr(
           'runtime.project.showimportdone.report_blocked_title', {},
-          'ΔE 或收敛状态仍有缺项，暂不生成最终报告',
-          'ΔE or convergence evidence is incomplete; the final report cannot be generated yet') + '"',
+          '尚未确认满足最终报告的全部条件。',
+          'Final report requirements have not been verified.') + '"',
       }, `<button class="btn primary" type="button" data-next="report"{value1}>查看或立即生成报告</button>`, '<button class="btn primary" type="button" data-next="report"{value1}>View or generate the report now</button>')) + '</div>';
     const deltaButton = box.querySelector('[data-next="delta"]');
     if (deltaButton) deltaButton.addEventListener('click', delta);
@@ -1487,7 +1648,9 @@
     const lis = box.querySelector('[data-next="lis"]');
     if (lis) lis.addEventListener('click', () => startLiS(projectIdFrom(result)));
     const reportButton = box.querySelector('[data-next="report"]');
-    if (reportReady && reportButton) reportButton.addEventListener('click', report);
+    if (reportReady && reportButton) reportButton.addEventListener('click', () => {
+      if (projectIdFrom(result) === State.currentProjectId) openReportWorkbench('report');
+    });
   }
 
   function selectReadyImports() {
@@ -1530,12 +1693,14 @@
   }
 
   async function openImport(sourceRoot) {
+    if (State.importPhase === 'saving') return;
     // 公开入口可从仪表盘直接调用；旧调用方曾传过模式名 "results"，它不是路径。
     if (sourceRoot === 'results') sourceRoot = '';
-    setExplicitWorkflow('import');
     if (typeof VCS.navigate === 'function') {
-      await VCS.navigate('project', { source: 'result-import' });
+      const result = await VCS.navigate('project', { source: 'result-import' });
+      if (result?.ok === false) return;
     }
+    setExplicitWorkflow('import');
     const ana = $('analysis-type');
     if (ana && ana.value !== 'adsorption') {
       ana.value = 'adsorption';
@@ -1546,8 +1711,6 @@
     scrollToCard('pj-import-card');
     if (sourceRoot) {
       setVal('pj-import-source', sourceRoot);
-      if (!val('pj-import-name')) setVal('pj-import-name', pathBase(sourceRoot));
-      if (!val('pj-import-root')) setVal('pj-import-root', pathParent(sourceRoot));
       await scanImport();
     } else {
       const input = $('pj-import-source');
@@ -2194,7 +2357,9 @@
       note.classList.toggle('ready', gate.ok);
       const prepared = reusablePreparedLis();
       const analysisPaused = ['unverified', 'incompatible'].includes(gate.methodStatus);
-      note.textContent = prepared && !prepared.submitted
+      note.textContent = prepared && prepared.reviewRequired ? submissionReviewHint()
+        : prepared && prepared.submitted ? submittedLabel(prepared)
+        : prepared
         ? tr("runtime.project.updatelisreadiness.text_c92c179248", { value1: prepared.name }, `本地项目“{value1}”已经生成。直接重试提交即可，不会重复生成或覆盖。`, 'The local project “{value1}” is already generated. Retry submission directly; nothing will be regenerated or overwritten.')
         : gate.ok
           ? analysisPaused
@@ -2206,10 +2371,10 @@
     if (button) {
       const prepared = reusablePreparedLis();
       button.disabled = State.lisBusy || State.inputScanBusy || !gate.ok ||
-        !!(prepared && prepared.submitted);
+        !!(prepared && (prepared.submitted || prepared.reviewRequired));
       if (!State.lisBusy) {
-        button.textContent = prepared && prepared.submitted
-          ? tr("runtime.project.updatelisreadiness.text_3fe6ea482c", {}, '整组已提交，自动托管运行中', 'The group was submitted; autopilot is running')
+        button.textContent = prepared && prepared.reviewRequired ? submissionReviewTitle()
+          : prepared && prepared.submitted ? submittedLabel(prepared)
           : prepared ? tr("runtime.project.updatelisreadiness.text_cae1b23b18", {}, '重试未提交成员（不会重复生成）', 'Retry unsubmitted members (do not regenerate)')
             : ['unverified', 'incompatible'].includes(gate.methodStatus)
               ? tr("runtime.project.updatelisreadiness.text_a63336ae96", {}, '生成并提交整组（ΔE / 报告待核验）', 'Generate and submit the group (ΔE / report pending validation)')
@@ -2248,13 +2413,17 @@
         '请选择 Li-S 参考能项目', 'Select a Li-S reference-energy project')
       : tr('runtime.project.reference.none_imported', {},
         '暂无已导入的 Li-S 参考能项目', 'No imported Li-S reference-energy projects');
+    const labels = projectLabels();
     sel.innerHTML = `<option value="">${VCS.esc(emptyLabel)}</option>` + refs.map(p => {
       const species = referenceSpecies(p);
       const count = species.length || Number(p.n_species_refs || 0);
       const english = !!(VCS.i18n && VCS.i18n.lang === 'en');
       const detail = species.length
         ? `${english ? ': ' : '：'}${species.join(english ? ', ' : '、')}` : '';
-      return tr("runtime.project.renderreferenceprojects.text_1d981dafe2", { value1: VCS.esc(projectId(p)), value2: VCS.esc(p.name || projectId(p)), value3: count, value4: VCS.esc(detail) }, `<option value="{value1}">{value2}（{value3} 个物种{value4}）</option>`, '<option value="{value1}">{value2} ({value3} species{value4})</option>');
+      return tr("runtime.project.renderreferenceprojects.text_1d981dafe2", {
+        value1: VCS.esc(projectId(p)), value2: VCS.esc(labels?.get(projectId(p)) || p.name || projectId(p)),
+        value3: count, value4: VCS.esc(detail),
+      }, `<option value="{value1}">{value2}（{value3} 个物种{value4}）</option>`, '<option value="{value1}">{value2} ({value3} species{value4})</option>');
     }).join('');
     const hit = refs.find(p => projectId(p) === previous) ||
       (!previous && refs.length === 1 ? refs[0] : null);
@@ -2641,12 +2810,20 @@
   async function submitLiSProject(projectIdValue, gate) {
     let password = null;
     let trust = false;
+    const profile = val('lis-profile');
     const operationId = 'project-submit-' + Date.now().toString(36) + '-' +
       String(projectIdValue || '').replace(/[^A-Za-z0-9_.-]/g, '-').slice(-32);
     for (let attempt = 0; attempt < 6; attempt++) {
-      const r = await VCS.call('submit_project_with_resources', projectIdValue,
-        val('lis-profile'), gate.cores, gate.walltime, password, trust, operationId);
-      if (!r || r.cancelled) return null;
+      let r;
+      try {
+        r = await VCS.call('submit_project_with_resources', projectIdValue,
+          profile, gate.cores, gate.walltime, password, trust, operationId);
+      } catch (_) {
+        // 请求可能已到达调度器，不能把连接中断解释为用户取消。
+        return { ok: false, requires_manual_recovery: true };
+      }
+      if (!r) return { ok: false, requires_manual_recovery: true };
+      if (r.cancelled === true) return null;
       if (r.needPassword) { password = r.password; continue; }
       if (r.error === 'NEED_PASSWORD') {
         password = await VCS.password();
@@ -2667,22 +2844,68 @@
 
   function preparedProjectId(result) { return projectIdFrom(result); }
 
+  function submissionReviewTitle() {
+    return tr('runtime.project.submission.review', {}, '提交回执待核对', 'Verify submission receipts');
+  }
+
+  function submissionReviewHint() {
+    return tr('runtime.project.submission.verify', {},
+      '请先核对调度器记录和本地作业台账。回执不完整，确认前请勿重复提交。',
+      'Verify the scheduler records against the local job ledger. Do not resubmit until every receipt is accounted for.');
+  }
+
+  function submittedLabel(outcome) {
+    if (outcome.noNewJobs) return tr('runtime.project.submission.no_new', {},
+      '本次没有新提交的作业', 'No new jobs were submitted');
+    return outcome.automated
+      ? tr("runtime.project.updatelisreadiness.text_3fe6ea482c", {},
+        '整组已提交，自动托管已开启', 'The group was submitted and autopilot is enabled')
+      : tr('runtime.project.submission.confirmed', {}, '已收到提交回执', 'Submission receipts confirmed');
+  }
+
+  function submissionOutcome(result) {
+    const response = result || {};
+    const results = Array.isArray(response.results) ? response.results : [];
+    const skipped = Array.isArray(response.skipped) ? response.skipped : [];
+    const submitted = Array.isArray(response.submitted) ? response.submitted : [];
+    const confirmed = new Set(submitted);
+    const accounted = new Set();
+    const invalid = item => {
+      if (typeof item?.dir !== 'string' || !item.dir || accounted.has(item.dir)) return true;
+      accounted.add(item.dir);
+      return false;
+    };
+    // 不能只核对结果总数。同一目录的重复回执不能替代另一个成员。
+    const mismatch = results.some(row => invalid(row) || typeof row.ok !== 'boolean' ||
+      confirmed.has(row.dir) !== row.ok) || skipped.some(invalid) ||
+      confirmed.size !== submitted.length || confirmed.size !== results.filter(row => row?.ok === true).length;
+    const reviewRequired = !!(response.requires_manual_recovery || response.recovery_details?.length ||
+      response.recovery_count || mismatch || (response.ok !== false && !response.error &&
+      (response.ok !== true || !accounted.size || !Array.isArray(response.results) ||
+        !Array.isArray(response.skipped) || !Array.isArray(response.submitted))));
+    const ok = response.ok === true && !response.busy && !response.error && !reviewRequired &&
+      results.every(row => row.ok === true);
+    return { ok, reviewRequired, noNewJobs: !submitted.length,
+      automated: ok && response.automation_enabled === true };
+  }
+
   function submissionRows(result) {
-    const raw = result && (result.results || result.submissions || result.jobs || result.items) || [];
+    const raw = Array.isArray(result?.results) ? result.results : [];
     const rows = raw.map((item, index) => {
       if (Array.isArray(item)) {
-        return { name: pathBase(item[0] || tr("runtime.project.submissionrows.text_ca271f224f", { value1: (index + 1) }, `作业 {value1}`, 'Job {value1}')), ok: item.length > 2 ? !!item[1] : true,
+        return { name: pathBase(item[0] || tr("runtime.project.submissionrows.text_ca271f224f", { value1: (index + 1) }, `作业 {value1}`, 'Job {value1}')), ok: item.length > 2 && item[1] === true,
           message: item.length > 2 ? item[2] : item[1] };
       }
       const row = item || {};
       const state = String(row.state || row.status || '').toUpperCase();
       return {
         name: row.name || pathBase(row.dir || row.job_dir || row.path || tr("runtime.project.submissionrows.text_ca271f224f", { value1: (index + 1) }, `作业 {value1}`, 'Job {value1}')),
-        ok: row.ok != null ? !!row.ok : !['FAILED', 'ERROR', 'BLOCKED'].includes(state),
-        message: row.message || row.error || row.job_id || state || tr("runtime.project.submissionrows.text_69df1816f0", {}, '已提交', 'Submitted'),
+        ok: row.ok === true,
+        message: row.message || row.error || row.job_id || state ||
+          (row.ok === true ? tr("runtime.project.submissionrows.text_69df1816f0", {}, '已提交', 'Submitted') : '—'),
       };
     });
-    (result && result.skipped || []).forEach((item, index) => {
+    (Array.isArray(result?.skipped) ? result.skipped : []).forEach((item, index) => {
       const row = item || {};
       rows.push({
         name: row.name || pathBase(row.dir || row.job_dir || row.path || tr("runtime.project.submissionrows.text_c4b783edd7", { value1: (index + 1) }, `跳过项 {value1}`, 'Skipped item {value1}')),
@@ -2757,16 +2980,18 @@
     bindLisRepairAction(box);
   }
 
-  function renderLisSubmitResult(prepared, submitted) {
+  function renderLisSubmitResult(prepared, submitted, outcome = submissionOutcome(submitted)) {
     const box = $('lis-submit-result');
     if (!box) return;
     const rows = submissionRows(submitted);
     const preparedId = preparedProjectId(prepared);
     const preparedName = projectNameFrom(prepared, val('pj-name'));
-    const ok = submitted && submitted.ok !== false && !submitted.error;
+    const { ok, reviewRequired, automated, noNewJobs } = outcome;
     const automationNotReady = !ok && /凭据.*保存|keyring|无人值守|自动(?:托管|驾驶).*保存/i.test(
       String(submitted && submitted.error || '')) && rows.some(row => row.ok && !row.skipped);
-    const heading = ok ? tr("runtime.project.renderlissubmitresult.text_0accad88ea", {}, '整组已生成并提交', 'The complete group was generated and submitted')
+    const heading = reviewRequired ? submissionReviewTitle()
+      : ok && noNewJobs ? submittedLabel(outcome)
+      : ok ? tr("runtime.project.renderlissubmitresult.text_0accad88ea", {}, '整组已生成并提交', 'The complete group was generated and submitted')
       : automationNotReady ? tr("runtime.project.renderlissubmitresult.text_99522945ec", {}, '任务已提交，但自动续算尚未接管', 'Tasks were submitted, but automatic continuation has not taken over') : tr("runtime.project.renderlissubmitresult.text_c51ae610f1", {}, '项目已生成，但提交没有全部完成', 'The project was generated, but submission did not complete for every member');
     let html = `<div class="lis-result-head ${ok ? 'ok' : 'bad'}"><b>${heading}</b>` +
       `<span>${VCS.esc(preparedName)}</span></div>`;
@@ -2784,24 +3009,26 @@
       html += '</tbody></table>';
     }
     if (submitted && submitted.error) html += `<div class="lis-result-error">${VCS.esc(submitted.error)}</div>`;
-    if (!ok) {
+    if (reviewRequired) {
+      html += `<div class="lis-result-fix"><span>${VCS.esc(submissionReviewHint())}</span></div>`;
+    } else if (!ok) {
       const action = lisRepairAction(submitted && submitted.error, 'submit');
       html += tr("runtime.project.renderlissubmitresult.text_b7356ec468", { value1: (VCS.esc(lisRepairHint(submitted && submitted.error, 'submit'))) }, `<div class="lis-result-fix"><b>怎么处理</b><span>{value1}</span>`, '<div class="lis-result-fix"><b>How to resolve it</b><span>{value1}</span>') +
         `<button class="btn" type="button" data-lis-fix="${action[0]}">${VCS.esc(action[1])}</button></div>`;
     }
-    if (ok) {
+    if (automated) {
       html += tr("runtime.project.renderlissubmitresult.text_406259b1ed", {}, '<div class="lis-result-next"><b>自动托管已开启</b><span>请保持软件运行。软件会监控队列，未收敛时最多续算 3 轮，', '<div class="lis-result-next"><b>Autopilot is enabled</b><span>Keep the application running. It monitors the queue and continues unconverged jobs for up to three rounds, ') +
-        tr("runtime.project.renderlissubmitresult.text_ee26eff34b", {}, '每轮轻量拉回 OUTCAR、OSZICAR、CONTCAR，全部完成后自动生成报告。</span></div>', 'retrieving OUTCAR, OSZICAR, and CONTCAR after each round, then generating the report when all jobs complete.</span></div>') +
-        tr("runtime.project.renderlissubmitresult.text_54d2d76ad1", {}, '<div class="actions lis-result-actions"><button class="btn primary" type="button" data-lis-next="jobs">查看任务进度</button>', '<div class="actions lis-result-actions"><button class="btn primary" type="button" data-lis-next="jobs">View task progress</button>') +
-        tr("runtime.project.renderlissubmitresult.text_b861ebf90c", {}, '<button class="btn" type="button" data-lis-next="results">查看项目 ΔE 与报告</button></div>', '<button class="btn" type="button" data-lis-next="results">View project ΔE and reports</button></div>');
+        tr("runtime.project.renderlissubmitresult.text_ee26eff34b", {}, '每轮轻量拉回 OUTCAR、OSZICAR、CONTCAR，全部完成后自动生成报告。</span></div>', 'retrieving OUTCAR, OSZICAR, and CONTCAR after each round, then generating the report when all jobs complete.</span></div>');
+    }
+    if (ok || reviewRequired) {
+      html += tr("runtime.project.renderlissubmitresult.text_54d2d76ad1", {}, '<div class="actions lis-result-actions"><button class="btn primary" type="button" data-lis-next="jobs">查看任务进度</button>', '<div class="actions lis-result-actions"><button class="btn primary" type="button" data-lis-next="jobs">View task progress</button>');
+      html += ok ? tr("runtime.project.renderlissubmitresult.text_b861ebf90c", {}, '<button class="btn" type="button" data-lis-next="results">查看项目 ΔE 与报告</button></div>', '<button class="btn" type="button" data-lis-next="results">View project ΔE and reports</button></div>') : '</div>';
     }
     box.innerHTML = html;
     box.hidden = false;
     bindLisRepairAction(box);
     const jobs = box.querySelector('[data-lis-next="jobs"]');
-    if (jobs) jobs.addEventListener('click', () => {
-      if (typeof VCS.navigate === 'function') VCS.navigate('jobs', { source: 'lis-submitted' });
-    });
+    if (jobs) jobs.addEventListener('click', () => openProjectRuns(preparedId, 'lis-submitted'));
     const results = box.querySelector('[data-lis-next="results"]');
     if (results) results.addEventListener('click', () => openProjectResults(preparedId));
   }
@@ -2812,6 +3039,7 @@
     updateLisReadiness();
     if (!gate.ok) { VCS.toast(gate.issue, 'fail'); return; }
     const reusable = reusablePreparedLis();
+    if (reusable && (reusable.reviewRequired || reusable.submitted)) return;
     const button = $('pj-submit-all');
     const resultBox = $('lis-submit-result');
     const operationFingerprint = lisContentFingerprint();
@@ -2895,7 +3123,13 @@
           tr("runtime.project.prepareandsubmitlis.text_e43a0afc44", {}, '没有提交任何新成员。再次点击主按钮即可直接重试，不会重复生成项目。', 'No new members were submitted. Select the primary button again to retry directly; the project will not be regenerated.'), 'submit');
         return;
       }
-      renderLisSubmitResult(prepared, submitted);
+      const outcome = submissionOutcome(submitted);
+      renderLisSubmitResult(prepared, submitted, outcome);
+      if (State.preparedLis) {
+        State.preparedLis.reviewRequired = outcome.reviewRequired;
+        State.preparedLis.automated = outcome.automated;
+        State.preparedLis.noNewJobs = outcome.noNewJobs;
+      }
       submissionRows(submitted).forEach(row => {
         const fallbackStatus = row.ok
           ? tr('runtime.project.submission.submitted', {}, '已提交', 'Submitted')
@@ -2904,17 +3138,24 @@
           name: row.name, result: row.message || fallbackStatus,
         }, '{name}：{result}', '{name}: {result}'), row.ok ? 'okc' : 'failc');
       });
-      if (submitted.ok === false || submitted.error) {
+      if (outcome.reviewRequired) {
+        VCS.log(submissionReviewHint(), 'failc');
+        VCS.toast(submissionReviewTitle(), 'warn');
+        return;
+      }
+      if (!outcome.ok) {
         VCS.log(tr("runtime.project.prepareandsubmitlis.text_4863988582", {}, '整组提交未完成:', 'Group submission did not complete:') + (submitted.error || tr("runtime.project.prepareandsubmitlis.text_4e3adff1ca", {}, '部分成员失败，请查看上方逐项结果', 'Some members failed; review the per-item results above')), 'failc');
         return;
       }
       if (State.preparedLis) State.preparedLis.submitted = true;
-      State.workflowSubmitted = true;
-      VCS.log(tr("runtime.project.prepareandsubmitlis.text_4a778e4c11", {}, '整组提交完成；自动续算、轻量下载和报告流程已开启', 'Group submission complete; automatic continuation, lightweight retrieval, and reporting are enabled'), 'okc');
+      State.workflowSubmitted = !outcome.noNewJobs;
+      VCS.log(submittedLabel(outcome), 'okc');
       if (window.Jobs && typeof window.Jobs.reload === 'function') await window.Jobs.reload();
       await reloadProjects();
-      if (VCS.pipeline && typeof VCS.pipeline.reconfigure === 'function') await VCS.pipeline.reconfigure();
-      VCS.toast(tr("runtime.project.prepareandsubmitlis.text_5ece070042", {}, '整组已提交；请保持软件运行以完成自动流程', 'The group was submitted; keep the application running to complete the automatic workflow'));
+      if (outcome.automated && VCS.pipeline && typeof VCS.pipeline.reconfigure === 'function') {
+        await VCS.pipeline.reconfigure();
+      }
+      VCS.toast(submittedLabel(outcome));
     } finally {
       State.lisBusy = false;
       syncLisInputLocks();
@@ -2940,32 +3181,24 @@
     else updateLisReadiness();
   }
 
+  async function openProjectRuns(id, source) {
+    const workspace = VCS.workspace;
+    if (!id || !workspace) return VCS.navigate('jobs', { source });
+    if (!workspace.projects.some(item => item.id === id)) await workspace.refresh();
+    return workspace.navigateRoute('project-runs', { projectId: id, resetJobFilters: true, source });
+  }
+
   async function routeNewCalculation() {
     if ((State.workflowPendingSubmit || State.workflowSubmitted || State.workflowNeedsHuman) &&
         !State.workflowResultReady) {
-      if (typeof VCS.navigate === 'function') await VCS.navigate('jobs', { source: 'adsorption-journey' });
+      await openProjectRuns(State.workflowProjectId, 'adsorption-journey');
       return;
     }
     await startLiS();
   }
 
   async function routeQuartetSubmit() {
-    if (typeof VCS.navigate === 'function') {
-      await VCS.navigate('jobs', {
-        source: 'adsorption-quartets', focusSelector: '#quick-submit-card',
-      });
-    }
-    const card = $('quick-submit-card');
-    if (card) {
-      if (card.getAttribute('data-open') !== '1') {
-        const head = card.querySelector(':scope > .acc-h');
-        if (head) head.click();
-        else card.setAttribute('data-open', '1');
-      }
-      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-    const button = $('qs-add-dir');
-    if (button) button.focus();
+    return VCS.navigate('jobs', { source:'adsorption-quartets', focusSelector:'#qs-add-dir' });
   }
 
   // ── 仅生成：复用主流程的逐成员 INCAR 契约，但不触发集群提交 ───────────────
@@ -3090,9 +3323,9 @@
   }
 
   function selectedCompareProjectIds() {
-    return State.projects
-      .map(projectId)
-      .filter(id => id && State.compareProjectIds.has(id));
+    const ids = State.projects.map(projectId).filter(id => id && State.compareProjectIds.has(id));
+    // A transient read failure must never silently turn a three-project comparison into two.
+    return ids.length === State.compareProjectIds.size ? ids : [];
   }
 
   function setCompareSelection(ids) {
@@ -3160,6 +3393,12 @@
     });
     if (!status) return;
     const preview = State.comparePreview;
+    if (!counts.selected && State.compareProjectIds.size) {
+      status.textContent = tr('project.compare.missing_selection', {},
+        '部分已选项目暂时无法读取。请刷新列表，或重新选择比较范围。',
+        'Some selected projects are unavailable. Refresh the list or choose the comparison again.');
+      return;
+    }
     if (!counts.selected) {
       status.innerHTML = tr("runtime.project.rendercomparesummary.text_52270befc2", {}, '<span class="pj-compare-empty">选择至少两个催化剂项目后，软件会先核对方法与反应路径。</span>', '<span class="pj-compare-empty">Select at least two catalyst projects; the application will first validate their methods and reaction pathways.</span>');
       return;
@@ -3175,11 +3414,13 @@
       return;
     }
     let h = '';
+    const labels = projectLabels();
     (preview.projects || []).forEach(project => {
       const ready = project.status === 'ready';
       const reasons = ready ? (project.warnings || []) : (project.block_reasons || []);
       h += `<div class="pj-compare-project ${ready ? 'ready' : 'blocked'}">` +
-        `<b>${VCS.esc(project.display_name || project.name || projectId(project))}</b>` +
+        `<b data-i18n-raw>${VCS.esc(labels?.get(projectId(project)) ||
+          project.display_name || project.name || projectId(project))}</b>` +
         `<span>${ready
           ? tr('runtime.project.compare.adsorption_valid', {}, '吸附能有效', 'Adsorption energy valid')
           : tr('runtime.project.compare.blocked', {}, '已阻断', 'Blocked')} · ${project.ladder
@@ -3289,7 +3530,19 @@
     const sel = $('pj-select');
     const id = projectId(project);
     if (sel && sel.value !== id) sel.value = id;
+    if (State.currentProjectId !== id) {
+      State.projectEpoch += 1;
+      const files = $('pj-report-files');
+      if (files) files.innerHTML = '';
+      const imported = $('pj-import-done');
+      if (imported) { imported.hidden = true; imported.innerHTML = ''; }
+      const lifecycle = $('pj-lifecycle-card');
+      if (lifecycle) lifecycle.open = false;
+    }
     State.currentProjectId = id;
+    State.deltaGeneration += 1;
+    const table = $('pj-table');
+    if (table) table.innerHTML = '';
     State.deltaResult = null;
     State.candidateEvaluation = null;
     restoreWorkflowState(project || null);
@@ -3345,19 +3598,58 @@
     } catch (_) { /* 本地存储不可用不阻塞 */ }
   }
 
-  async function performProjectReload(generation, preferredReference) {
-    const sel = $('pj-select');
-    const [r, pipeline] = await Promise.all([
+  function projectListNotice() {
+    if (State.projectListUnavailable) return tr('project.overview.unavailable', {},
+      '无法读取项目列表。请检查项目登记文件后刷新。',
+      'Could not read the project list. Check the project registry and refresh.');
+    if (State.projectExcludedCount) return tr('project.overview.excluded',
+      {count:State.projectExcludedCount},
+      '有 {count} 条项目记录无法读取或标识重复，已暂时隐藏。请检查登记文件后刷新。',
+      '{count} entries are hidden because they are unreadable or share a project ID. Check the registry and refresh.');
+    return '';
+  }
+
+  function renderProjectListNotice() {
+    const notice = projectListNotice();
+    const warning = $('pj-list-warning');
+    const retry = $('pj-list-retry');
+    if (warning) { warning.hidden = !notice; warning.textContent = notice; }
+    if (retry) retry.hidden = !notice;
+  }
+
+  async function readProjectOverview() {
+    if (typeof window.pywebview?.api?.proj_overview === 'function') {
+      try {
+        const snapshot = await VCS.call('proj_overview');
+        return [snapshot?.listing, snapshot?.pipeline];
+      } catch (_) { return [null, null]; }
+    }
+    // Older bridge versions expose only the two individual read methods.
+    const [listed, status] = await Promise.allSettled([
       VCS.call('proj_list'), VCS.call('pipeline_status'),
     ]);
+    return [listed.value, status.value];
+  }
+
+  async function performProjectReload(generation, preferredReference) {
+    const sel = $('pj-select');
+    const selectionGeneration = State.projectSelectionGeneration;
+    const [r, pipeline] = await readProjectOverview();
     // 后发请求拥有工作区上下文；旧响应不得再改 State、DOM 或当前项目。
     if (generation !== State.projectReloadGeneration) {
       return { ok: false, stale: true, generation };
     }
-    const listSucceeded = !!(r && r.ok !== false && !r.error && Array.isArray(r.projects));
-    const pipelineById = new Map(((pipeline && pipeline.projects) || [])
+    const partial = r?.status === 'degraded' && Number.isSafeInteger(r.excluded_count)
+      && r.excluded_count > 0;
+    const listSucceeded = !!(r && r.ok !== false && Array.isArray(r.projects) &&
+      (partial || (!r.error && (!r.status || r.status === 'ready'))));
+    State.projectListUnavailable = !listSucceeded;
+    State.projectExcludedCount = listSucceeded && partial ? r.excluded_count : 0;
+    renderProjectListNotice();
+    const pipelineById = new Map((Array.isArray(pipeline && pipeline.projects) ? pipeline.projects : [])
       .map(item => [rawProjectId(item), item]).filter(entry => entry[0]));
-    const projectRows = listSucceeded ? r.projects : State.projects;
+    // A cached ID must never regain selection, analysis or report rights during an outage.
+    const projectRows = listSucceeded ? r.projects : [];
     State.projects = projectRows.map(project => {
       const id = rawProjectId(project);
       if (!id) return null;
@@ -3370,6 +3662,10 @@
         pipeline_stage: progress.stage || '',
         pipeline_needs_human: !!progress.needs_human,
         pipeline_recover_round: Number(progress.recover_round || 0),
+        publication_gate_status: progress.publication_gate_status || '',
+        scientific_status: progress.scientific_status || '',
+        scientific_stale: !!progress.scientific_stale,
+        artifact_status: progress.artifact_status || '',
         n_done: Number(progressCounts.done != null ? progressCounts.done
           : progress.done != null ? progress.done
             : projectCounts.done != null ? projectCounts.done : project.n_done || 0),
@@ -3378,58 +3674,73 @@
             : projectCounts.members != null ? projectCounts.members : project.n_members || 0),
       });
     }).filter(Boolean);
+    document.dispatchEvent(new CustomEvent('vcs:project-listing', {detail:{
+      status: !listSucceeded ? 'unavailable' : partial ? 'degraded' : 'ready',
+      projects: State.projects.map(project => ({
+        ...projectContext(project), stage:project.pipeline_stage,
+        needs_human:project.pipeline_needs_human,
+        artifact_status:project.artifact_status, scientific_status:project.scientific_status,
+      })),
+    }}));
     State.comparePreview = null;
     State.comparePreviewGeneration += 1;
-    if (listSucceeded) reconcileCompareSelection();
+    if (listSucceeded && !partial) reconcileCompareSelection();
     else restoreCompareSelection();
-    if (r && r.error) VCS.log(tr("runtime.project.performprojectreload.text_7c736d8790", {}, '读取项目列表失败:', 'Failed to load project list:') + r.error, 'failc');
+    if (projectListNotice()) VCS.log(projectListNotice(), listSucceeded ? 'warnc' : 'failc');
     renderReferenceProjects(preferredReference);
-    if (!sel) return { ok: true, stale: false, generation };
+    const result = { ok: listSucceeded, stale: false, generation };
+    if (!sel) return result;
+    sel.disabled = !listSucceeded;
     sel.innerHTML = '';
     if (!State.projects.length) {
       const o = document.createElement('option');
-      o.value = ''; o.textContent = tr("runtime.project.performprojectreload.text_2115ae53c9", {}, '(暂无项目)', '(No projects)');
+      o.value = ''; o.textContent = projectListNotice()
+        ? tr('dashboard.data.unavailable', {}, '数据暂不可用', 'Data unavailable')
+        : tr("runtime.project.performprojectreload.text_2115ae53c9", {}, '(暂无项目)', '(No projects)');
       sel.appendChild(o);
-      State.currentProjectId = '';
-      restoreWorkflowState(null);
+      applyProjectSelection(null, { persist: false, publish: false });
       renderFigProjList();
-      updateProjectSummary();
-      updateJourney();
-      updateProjectHub();
-      refreshCandidateEvaluation('');
       scheduleComparePreview();
-      return { ok: true, stale: false, generation };
+      return result;
     }
     const placeholder = document.createElement('option');
     placeholder.value = '';
     placeholder.textContent = tr('runtime.project.performprojectreload.no_selection', {},
       '(未选择项目)', '(No project selected)');
     sel.appendChild(placeholder);
+    const labels = projectLabels();
     State.projects.forEach(p => {
       const o = document.createElement('option');
       o.value = projectId(p);
+      o.setAttribute('data-i18n-raw', '');
       const refs = referenceSpecies(p).length;
-      o.textContent = (p.name || tr("runtime.project.performprojectreload.text_6b1efca7fc", {}, '(未命名)', '(Unnamed)')) + tr("runtime.project.performprojectreload.text_b79209ecf1", { value1: (p.n_members) }, `（{value1} 成员`, ' ({value1} members') +
-        (refs ? tr("runtime.project.performprojectreload.text_df72e94e17", { value1: (refs) }, ` · {value1} 参考物种`, ' · {value1} reference species') : '') + '）';
+      const label = labels?.get(o.value) || p.name ||
+        tr("runtime.project.performprojectreload.text_6b1efca7fc", {}, '(未命名)', '(Unnamed)');
+      o.textContent = label + tr("runtime.project.performprojectreload.text_b79209ecf1",
+        { value1: p.n_members }, `（{value1} 成员`, ' ({value1} members') +
+        (refs ? tr("runtime.project.performprojectreload.text_df72e94e17",
+          { value1: refs }, ` · {value1} 参考物种`, ' · {value1} reference species') : '') +
+        (VCS.i18n && VCS.i18n.lang === 'en' ? ')' : '）');
       sel.appendChild(o);
     });
     purgeLegacyProjectStorage();
     const requested = State.requestedProject;
     const requestedHit = requested && requested.generation === State.projectSelectionGeneration
       ? State.projects.find(project => matchesRequestedProject(project, requested)) : null;
-    const active = State.projects.slice().reverse().find(p =>
+    const active = !VCS.workspace && State.projects.slice().reverse().find(p =>
       ['submit', 'monitor', 'recover'].includes(p.pipeline_stage) || p.pipeline_needs_human);
     const workspaceId = String(VCS.workspace && VCS.workspace.state &&
       VCS.workspace.state.project_id || '');
     const liveSelection = State.currentProjectId || (sel ? sel.value : '');
-    const candidates = [requestedHit && projectId(requestedHit), preferredReference,
+    const candidates = [requestedHit && projectId(requestedHit),
+      selectionGeneration === State.projectSelectionGeneration && preferredReference,
       workspaceId, liveSelection, active && projectId(active)];
     const want = candidates.find(id => State.projects.some(p => projectId(p) === id)) || '';
     applyProjectSelection(State.projects.find(p => projectId(p) === want) || null);
     if (requestedHit && State.requestedProject === requested) State.requestedProject = null;
     renderFigProjList();
     scheduleComparePreview();
-    return { ok: true, stale: false, generation };
+    return result;
   }
 
   async function reloadProjects(preferredReference) {
@@ -3453,9 +3764,11 @@
     if (!box) return;
     box.innerHTML = '';
     if (!State.projects.length) {
-      box.textContent = tr("runtime.project.renderfigprojlist.text_2115ae53c9", {}, '(暂无项目)', '(No projects)');
+      box.textContent = projectListNotice() ||
+        tr("runtime.project.renderfigprojlist.text_2115ae53c9", {}, '(暂无项目)', '(No projects)');
       return;
     }
+    const labels = projectLabels();
     State.projects.forEach(p => {
       const lab = document.createElement('label');
       const cb = document.createElement('input');
@@ -3475,7 +3788,9 @@
       });
       lab.appendChild(cb);
       const text = document.createElement('span');
-      text.textContent = p.name || tr("runtime.project.renderfigprojlist.text_6b1efca7fc", {}, '(未命名)', '(Unnamed)');
+      text.setAttribute('data-i18n-raw', '');
+      text.textContent = labels?.get(projectId(p)) || p.name ||
+        tr("runtime.project.renderfigprojlist.text_6b1efca7fc", {}, '(未命名)', '(Unnamed)');
       lab.appendChild(text);
       if (preview) {
         const state = document.createElement('small');
@@ -3889,6 +4204,14 @@
     renderCandidateEvaluation(result);
   }
 
+  function finalDeltaReady(result) {
+    return !!(result && result.ok === true && !result.error &&
+      result.final_report_eligible === true && Array.isArray(result.rows) && result.rows.length &&
+      result.rows.every(row => row && Number.isFinite(row.delta_e)) &&
+      String(result.method_consistency && result.method_consistency.status || '')
+        .toLowerCase() !== 'incompatible');
+  }
+
   function updateProjectSummary(deltaResult) {
     const box = $('pj-project-summary');
     const sel = $('pj-select');
@@ -3899,7 +4222,8 @@
     const csvButton = $('pj-csv');
     if (!box) return;
     if (!project) {
-      box.innerHTML = tr("runtime.project.updateprojectsummary.text_f514e76994", {}, '<b>还没有可查看的项目</b><span>下一步：先导入已算结果，或用参考能开始新的吸附计算。</span>', '<b>No project is available to view</b><span>Next: import completed results, or start a new adsorption calculation with reference energies.</span>');
+      box.innerHTML = VCS.esc(projectListNotice()) ||
+        tr("runtime.project.updateprojectsummary.text_f514e76994", {}, '<b>还没有可查看的项目</b><span>下一步：先导入已算结果，或用参考能开始新的吸附计算。</span>', '<b>No project is available to view</b><span>Next: import completed results, or start a new adsorption calculation with reference energies.</span>');
       [deltaButton, reportButton, csvButton].forEach(button => { if (button) button.disabled = true; });
       State.reportDiagnostic = false;
       syncReportFormatControls();
@@ -3920,8 +4244,7 @@
     const methodBlocked = String(deltaResult && deltaResult.method_consistency &&
       deltaResult.method_consistency.status || '').toLowerCase() === 'incompatible';
     const backendFinal = deltaResult && deltaResult.final_report_eligible;
-    const complete = !!(rows && rows.length && rows.every(row => row.delta_e != null) &&
-      !methodBlocked && backendFinal === true);
+    const complete = finalDeltaReady(deltaResult);
     const missing = rows ? rows.filter(row => row.delta_e == null).length : null;
     const pipelineStage = String(project.pipeline_stage || project.autopilot_stage || '').trim();
     let stage;
@@ -3931,7 +4254,7 @@
       next = tr("runtime.project.updateprojectsummary.text_6f1d108025", {}, '下一步：统一泛函、ENCUT、色散和 POTCAR 后重算。', 'Next: align the functional, ENCUT, dispersion, and POTCAR, then recalculate.');
     } else if (complete) {
       stage = tr("runtime.project.updateprojectsummary.text_78a04f189e", {}, 'ΔE 已完整', 'ΔE is complete'); next = tr("runtime.project.updateprojectsummary.text_b678f7c02f", {}, '下一步：后台会自动生成 HTML、Word 与 PDF，也可立即手动生成。', 'Next: HTML, Word, and PDF will be generated in the background, or you can generate them now.');
-    } else if (rows && rows.length && rows.every(row => row.delta_e != null) && backendFinal === false) {
+    } else if (rows && rows.length && rows.every(row => row.delta_e != null) && backendFinal !== true) {
       stage = tr("runtime.project.updateprojectsummary.text_2cd4b30065", {}, 'ΔE 可预览，最终报告仍被门禁阻止', 'ΔE preview is available, but the final report is still blocked by the gate');
       next = tr("runtime.project.updateprojectsummary.text_dcc99113a2", {
         value1: deltaResult.final_report_reason || tr(
@@ -3941,7 +4264,10 @@
     } else if (missing != null && missing > 0) {
       stage = tr("runtime.project.updateprojectsummary.text_6447ef3714", { value1: (missing) }, `{value1} 个构型尚缺可靠 ΔE`, '{value1} configurations still lack reliable ΔE');
       next = tr("runtime.project.updateprojectsummary.text_79bd6b9f2d", {}, '下一步：保持软件运行等待自动下载/续算，完成后点“刷新并计算 ΔE”。', 'Next: keep the application running for automatic download/continuation; when complete, select Refresh and calculate ΔE.');
-    } else if (done != null && total && done < total) {
+    } else if (project.pipeline_needs_human) {
+      stage = tr('project.overview.check_jobs', {}, '需人工检查', 'Needs attention');
+      next = projectNextStep(project);
+    } else if (done != null && total && done < total && ['monitor', 'recover'].includes(pipelineStage)) {
       stage = tr("runtime.project.updateprojectsummary.text_649f897b50", { value1: (done), value2: (total) }, `自动运行中 {value1}/{value2}`, 'Automatic execution {value1}/{value2}');
       next = tr("runtime.project.updateprojectsummary.text_9374d1b15a", {}, '下一步：保持软件运行；任务完成后回来刷新 ΔE。', 'Next: keep the application running; return and refresh ΔE after the tasks complete.');
     } else if (!total && refs.length) {
@@ -3980,11 +4306,20 @@
   async function delta() {
     const proj = currentProject();
     if (!proj) return null;
+    const generation = ++State.deltaGeneration;
+    State.deltaResult = null;
+    restoreWorkflowState(proj);
+    updateProjectSummary();
+    updateJourney();
     const box = $('pj-table');
     if (box) box.innerHTML = '';
     VCS.log(tr("runtime.project.delta.text_b9609f43e7", {}, '计算项目「', 'Calculating ΔE for project “') + (proj.name || '') + tr("runtime.project.delta.text_0d02fca122", {}, '」的 ΔE…', '”…'));
-    const r = await VCS.call('proj_delta', projectId(proj));
-    if (!r || r.ok === false || r.error) {
+    let r;
+    try { r = await VCS.call('proj_delta', projectId(proj)); }
+    catch (_) { r = null; }
+    if (generation !== State.deltaGeneration || projectId(proj) !== State.currentProjectId) return null;
+    if (!r || r.ok !== true || r.error || !Array.isArray(r.rows) ||
+        r.rows.some(row => !row || typeof row !== 'object')) {
       VCS.log(tr("runtime.project.delta.text_bebc908a4e", {}, '计算 ΔE 失败:', 'ΔE calculation failed:') + ((r && r.error) || tr("runtime.project.delta.text_bd5e21c357", {}, '未知错误', 'Unknown error')), 'failc');
       updateProjectSummary();
       return null;
@@ -3992,11 +4327,7 @@
     State.deltaResult = r;
     renderDelta(r);
     refreshCandidateEvaluation(projectId(proj));
-    const rows = r.rows || [];
-    const methodBlocked = String(r.method_consistency && r.method_consistency.status || '')
-      .toLowerCase() === 'incompatible';
-    State.workflowAnalysisReady = !!(!methodBlocked && rows.length &&
-      rows.every(row => row.delta_e != null) && r.final_report_eligible === true);
+    State.workflowAnalysisReady = !!finalDeltaReady(r);
     // ΔE 通过门禁只代表可以生成报告；只有后端 report_done 标记才表示
     // 最终报告已经真正写出并与当前结果哈希绑定。
     State.workflowResultReady = State.workflowStage === 'report_done';
@@ -4332,11 +4663,13 @@
   // ── 单项目报告:同一快照生成 HTML + Word + PDF；旧后端回退 HTML ───────────
   async function report() {
     const proj = currentProject();
-    if (!proj) return;
+    if (!proj || State.reportBusy) return;
+    const epoch = State.projectEpoch;
     const selectedFormats = requireReportFormats();
     if (!selectedFormats) return;
     const selectedLabel = reportFormatLabel(selectedFormats);
     const dr = await VCS.call('pick_dir');
+    if (epoch !== State.projectEpoch || State.reportBusy) return;
     if (dr && dr.error) { VCS.log(tr("runtime.project.report.text_d802c7d8d3", {}, '选择目录失败:', 'Failed to select directory:') + dr.error, 'failc'); return; }
     if (!dr || !dr.path) return;   // 用户取消
     State.reportBusy = true;
@@ -4347,6 +4680,7 @@
     try {
       let r = await VCS.call(
         'proj_report_bundle', projectId(proj), dr.path, selectedFormats, true);
+      if (epoch !== State.projectEpoch) return;
       if (bridgeMethodUnavailable(r)) {
         if (selectedFormats.length !== 1 || selectedFormats[0] !== 'html') {
           r = {
@@ -4362,6 +4696,7 @@
         }
         const save = joinPath(dr.path, (proj.name || 'project') + tr("runtime.project.report.text_b428d9b3ca", {}, '_完整报告.html', '_full_report.html'));
         const legacy = await VCS.call('proj_report', projectId(proj), save, true);
+        if (epoch !== State.projectEpoch) return;
         r = legacy && !legacy.error
           ? Object.assign({}, legacy, { files: { html: legacy.file || save } })
           : legacy;
@@ -4384,6 +4719,7 @@
       // 重新读取管线状态；只有后端已经落下与当前输入/结果哈希绑定的
       // report_done 标记时，界面才把整个自动流程显示为完成。
       await reloadProjects(projectId(proj));
+      if (epoch !== State.projectEpoch) return;
       VCS.toast(r.kind === 'diagnostic' ? tr("runtime.project.report.text_6d3deb78d8", { value1: (selectedLabel) }, `{value1} 诊断报告已生成`, '{value1} diagnostic report generated') : tr("runtime.project.report.text_0ebad8042a", { value1: (selectedLabel) }, `{value1} 报告已生成`, '{value1} report generated'));
     } finally {
       State.reportBusy = false;
@@ -4478,7 +4814,30 @@
   // ── 初始化 ─────────────────────────────────────────────────────────────────
   function wire(id, fn) { const el = $(id); if (el) el.addEventListener('click', fn); }
 
+  function openOverviewRoute(route) {
+    const id = projectId(currentProjectRecord());
+    if (!id || !VCS.workspace) return;
+    return VCS.workspace.navigateRoute(route, {
+      projectId: id, source: 'project-overview', resetJobFilters: route === 'project-runs',
+    });
+  }
+
+  function openProjectPanel(id, selector) {
+    const panel = $(id);
+    if (!panel || panel.hidden) return;
+    if (panel.tagName === 'DETAILS') panel.open = true;
+    const target = panel.querySelector(selector) || panel;
+    if (!target.matches('input, button, select, summary, textarea')) target.tabIndex = -1;
+    panel.scrollIntoView({ block: 'start' });
+    target.focus({ preventScroll: true });
+  }
+
   function init() {
+    wire('pj-overview-jobs', () => openOverviewRoute('project-runs'));
+    wire('pj-overview-members', () => openOverviewRoute('project-members'));
+    wire('pj-overview-explore', () => openProjectPanel('pj-explorer', 'summary'));
+    wire('pj-overview-manage', () => openProjectPanel('pj-lifecycle-card', '#pj-lifecycle-target-name'));
+    wire('pj-overview-notes', () => openProjectPanel('rn-project-panel', '#rn-project-title'));
     wire('pj-import-source-btn', chooseImportSource);
     wire('pj-import-scan', scanImport);
     wire('pj-import-root-btn', () => pickDirInto('pj-import-root').then(updateImportCommit));
@@ -4499,7 +4858,11 @@
       });
       renderImport();
     });
-    ['pj-import-source', 'pj-import-name', 'pj-import-root'].forEach(id => {
+    $('pj-import-source')?.addEventListener('input', () => {
+      resetImportReview();
+      updateImportCommit();
+    });
+    ['pj-import-name', 'pj-import-root'].forEach(id => {
       const el = $(id); if (el) el.addEventListener('input', updateImportCommit);
     });
     wire('pj-slab-btn', () => {
@@ -4586,6 +4949,7 @@
       });
     });
     wire('pj-refresh', () => reloadProjects());
+    wire('pj-list-retry', () => reloadProjects());
     wire('pj-delta', delta);
     wire('pj-csv', exportCsv);
     wire('pj-report', () => openReportWorkbench('report'));
@@ -4629,8 +4993,8 @@
     updateJourney();
     updateProjectHub();
     loadPresets();
-    reloadProjects();
-    loadLisProfiles();
+    // 工作区负责恢复已保存的项目。隐藏页无需再读一次全部作业或抢选活跃项目。
+    if (!VCS.workspace) { reloadProjects(); loadLisProfiles(); }
   }
 
   async function selectRequestedProject(value) {
@@ -4645,7 +5009,7 @@
     const hit = State.projects.find(project => matchesRequestedProject(project, request)) || null;
     if (State.requestedProject === request) State.requestedProject = null;
     if (!hit) return false;
-    applyProjectSelection(hit);
+    if (State.currentProjectId !== wanted) applyProjectSelection(hit);
     return true;
   }
 
@@ -4654,14 +5018,15 @@
   }
 
   function current() {
-    return publicProject(currentProjectRecord());
+    return projectContext(currentProjectRecord());
   }
 
   function list() {
-    return State.projects.map(publicProject);
+    return State.projects.map(projectContext);
   }
 
   function redrawLanguage() {
+    renderProjectListNotice();
     if (State.reportCapabilityState === 'pending') {
       const reason = reportCapabilityPendingReason();
       State.reportCapabilities.docx = { available: false, reason };
@@ -4685,6 +5050,15 @@
   // 切回项目页时刷新项目下拉
   document.addEventListener('vcs:page', e => {
     if (e.detail && e.detail.page === 'project') {
+      if (e.detail.route === 'project-members') {
+        const analysis = $('analysis-type');
+        if (analysis && analysis.value !== 'adsorption' && Array.from(analysis.options).some(
+          option => option.value === 'adsorption' && !option.disabled && !option.hidden &&
+            !option.hasAttribute('data-task-hidden') && !option.hasAttribute('data-scene-hidden'))) {
+          analysis.value = 'adsorption';
+          analysis.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
       reloadProjects(); loadLisProfiles();
       if (e.detail.source === 'resume-center') resumeImportDraftEntry();
     } else {
@@ -4693,6 +5067,13 @@
     }
   });
   document.addEventListener('vcs:scenario', e => applyProjectMode(e.detail && e.detail.scenario));
+  document.addEventListener('vcs:workspace-project', e => {
+    if (!e.detail || !e.detail.cleared) return;
+    State.projectSelectionGeneration += 1;
+    State.requestedProject = null;
+    State.explicitWorkflow = '';
+    applyProjectSelection(null, {persist:false, publish:false});
+  });
   document.addEventListener('vcs:calculation', applyProjectCalculation);
   document.addEventListener('vcs:language', redrawLanguage);
 
@@ -4714,10 +5095,16 @@
       updateProjectHub,
       lifecycleRequestCurrent,
       applyProjectSelection,
+      delta,
+      finalDeltaReady,
+      renderLisSubmitResult,
+      submitLiSProject,
       setCompareSelection,
       refreshComparePreview,
       makeFigures,
       makeCompareFigures,
+      scanImport,
+      commitImport,
       persistImportDraftReference,
       clearImportDraftReference,
       discardImportDraft,

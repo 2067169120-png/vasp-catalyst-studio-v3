@@ -30,7 +30,7 @@ jobs:
       - name: Install lint dependencies
         run: python -m pip install -e ".[dev]"
       - name: Ruff lint
-        run: python -m ruff check vcstudio tests packaging
+        run: python -m ruff check vcstudio tests packaging tools
       - name: Check every first-party JavaScript file
         shell: bash
         run: |

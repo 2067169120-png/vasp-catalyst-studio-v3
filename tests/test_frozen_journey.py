@@ -98,6 +98,7 @@ def test_real_bridge_journey_is_offline_isolated_and_persistent(tmp_path):
     assert fixture['registered_jobs'] == 2
     assert fixture['job_states'] == ['CREATED']
     assert fixture['scientific_evidence'] == 'incomplete'
+    assert _phase(report, 'jobs-visible')['detail']['dashboard_jobs'] == 2
     assert analysis['acceptance_state'] == 'blocked'
     assert analysis['scientific_status'] == 'unverified'
     assert analysis['denominator']['numeric_configurations'] == 0

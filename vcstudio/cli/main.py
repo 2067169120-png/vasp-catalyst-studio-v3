@@ -1,9 +1,4 @@
-"""vcs 命令行入口。
-
-M1 子命令:`gen` —— POSCAR + 用户 INCAR → VASP 输入四件套。
-(submit/status/monitor/analyze 等推迟到 M2-M4。)
-中文注释允许,英文标识符。
-"""
+"""vcs 命令行入口，支持生成输入、只读查看本地作业和启动图形界面。"""
 from __future__ import annotations
 
 import argparse
@@ -11,8 +6,7 @@ import importlib.util
 import os
 import sys
 
-from vcstudio.generate.job_builder import build_job_dir
-from vcstudio.generate.potcar import PotcarError
+from vcstudio.shared.manifest import VALID_STATES
 
 _PYWEBVIEW_HINT = (
     '错误: 未安装 pywebview(Web 界面依赖)。请先安装:\n'
@@ -22,6 +16,9 @@ _PYWEBVIEW_HINT = (
 
 
 def cmd_gen(args) -> int:
+    from vcstudio.generate.job_builder import build_job_dir
+    from vcstudio.generate.potcar import PotcarError
+
     if not os.path.isfile(args.incar):
         print(f'错误: INCAR 文件不存在: {args.incar}', file=sys.stderr)
         return 1
@@ -66,6 +63,14 @@ def cmd_gen(args) -> int:
     return 0
 
 
+def cmd_status(args) -> int:
+    if args.job_dir and args.project is not None:
+        print('错误: --job-dir 只读指定目录，不能同时按 --project 筛选。', file=sys.stderr)
+        return 2
+    from vcstudio.cli.inspect_jobs import show_status
+    return show_status(args)
+
+
 def _launch_web_gui() -> int:
     """启动默认 Web GUI(pywebview + gui_web)。缺 pywebview → 中文安装提示,返回 1。
 
@@ -108,6 +113,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help='关闭 INCAR 校验补全(原文照抄,不追加)')
     g.add_argument('--lib-root', default=None, help='POTCAR 库根(覆盖 config)')
     g.set_defaults(func=cmd_gen)
+
+    status = sub.add_parser(
+        'status', help='只读查看已登记作业或指定目录的本地状态',
+        description='只读本地记录，不查询集群。DONE 仅为作业状态，不代表通过科学验证。',
+        epilog='筛选仅作用于可读作业。退出码 0 表示读取完整，1 表示有记录未能读取，2 表示参数错误。')
+    source = status.add_mutually_exclusive_group()
+    source.add_argument('--ledger', metavar='FILE', help='指定 jobs.json，项目表取同目录 projects.json')
+    source.add_argument('--job-dir', action='append', metavar='DIR',
+                        help='直接读取目录中的 job.yaml，可重复，不访问登记表')
+    status.add_argument('--state', type=str.upper, action='append', choices=VALID_STATES,
+                        help='按状态筛选，可重复指定多个状态')
+    status.add_argument('--project', metavar='TEXT', help='匹配已登记项目名称中的关键词')
+    status.add_argument('--name', metavar='TEXT', help='匹配作业目录名中的关键词')
+    status.add_argument('--json', action='store_true', help='输出 JSON，便于脚本读取')
+    status.set_defaults(func=cmd_status)
 
     gui_p = sub.add_parser('gui', help='打开图形界面(默认 Web;--legacy 用旧 tkinter)')
     gui_p.add_argument('--legacy', action='store_true',

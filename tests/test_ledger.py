@@ -8,16 +8,62 @@ from vcstudio.cluster import ledger
 from vcstudio.shared import manifest
 
 
-def _slow_owned_register(ledger_path, job_dir, transaction_id, entered, release, results):
-    original = ledger._save_state
+def test_projection_indexes_each_input_once_and_undo_preserves_other_writers(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.json"
+    base = [str(tmp_path / f"old-{i}") for i in range(100)]
+    projected = base[40:] + [str(tmp_path / f"new-{i}") for i in range(40)]
+    other = str(tmp_path / "unrelated")
+    current = base + [other, projected[-1]]
+    path.write_text(json.dumps({"job_dirs": current, "meta": {"keep": True}}), encoding="utf-8")
+    snapshot = ledger.projection_snapshot(path)
+    calls = []
 
-    def slow_save(path, dirs, owners):
+    def key(value):
+        calls.append(value)
+        return str(value)
+
+    monkeypatch.setattr(ledger, "_entry_key", key)
+    kwargs = dict(transaction_id="7" * 32, base_sha256="0" * 64,
+                  base_entries=base, projected_entries=projected, path=path)
+    merged = ledger.merge_projection(**kwargs)
+    assert len(calls) <= len(base) + len(projected) + len(current)
+    assert not merged["cas_matched"] and snapshot["sha256"] != merged["sha256"]
+    assert merged["job_dirs"] == base[40:] + [other, projected[-1]] + projected[60:-1]
+    assert len(merged["undo_receipt"]["actual_added"]) == 39
+    assert merged["payload"]["meta"] == {"keep": True}
+    assert ledger.merge_projection(**kwargs)["sha256"] == merged["sha256"]
+
+    # 回滚只能撤回本事务实际新增且仍拥有的条目。
+    restored = ledger.rollback_projection(transaction_id=kwargs["transaction_id"], path=path)
+    assert set(restored["job_dirs"]) == set(current)
+    assert not restored["owners"]
+    assert restored["payload"]["meta"] == {"keep": True}
+
+
+def test_projection_rejects_aliases_without_modifying_ledger(tmp_path):
+    path = tmp_path / "jobs.json"
+    job = tmp_path / "one"
+    ledger.register(job, path)
+    before = path.read_bytes()
+    with pytest.raises(ledger.LedgerProjectionError, match="duplicate"):
+        ledger.merge_projection(
+            transaction_id="8" * 32, base_sha256="0" * 64,
+            base_entries=[str(job)], projected_entries=[str(job), str(job / ".." / "one")],
+            path=path,
+        )
+    assert path.read_bytes() == before
+
+
+def _slow_owned_register(ledger_path, job_dir, transaction_id, entered, release, results):
+    original = ledger._save_payload
+
+    def slow_save(path, payload):
         entered.set()
         if not release.wait(10):
             raise TimeoutError("test did not release ledger writer")
-        return original(path, dirs, owners)
+        return original(path, payload)
 
-    ledger._save_state = slow_save
+    ledger._save_payload = slow_save
     results.put(("method", ledger.register_owned(
         job_dir, transaction_id, path=ledger_path)))
 
@@ -43,6 +89,19 @@ def test_register_dedup_unregister_roundtrip(tmp_path):
     assert ledger.list_dirs(path=lp) == [str(d2.resolve())]
 
 
+def test_register_many_returns_only_its_additions_and_never_writes_for_noop(tmp_path, monkeypatch):
+    lp = tmp_path / 'jobs.json'
+    a, b, c = (tmp_path / name for name in ('a', 'b', 'c'))
+    ledger.register_owned(a, 'e' * 32, lp)
+    assert ledger.register_many([b, a, b / '..' / 'b', c], lp) == [str(b), str(c)]
+    assert ledger.list_dirs(lp) == list(map(str, (a, b, c)))
+    assert ledger.registration_state(a, 'e' * 32, lp)['owned']
+    monkeypatch.setattr(ledger, '_save_payload', lambda *_: pytest.fail('unexpected write'))
+    assert ledger.register_many([a, b, c], lp) == []
+    with pytest.raises(ValueError):
+        ledger.register_many([tmp_path / 'd', ''], lp)
+
+
 def test_load_all_reads_manifest_or_none(tmp_path):
     lp = tmp_path / 'jobs.json'
     d1 = tmp_path / 'with_manifest'
@@ -62,11 +121,84 @@ def test_load_all_reads_manifest_or_none(tmp_path):
     assert rows[1][1] is None and rows[2][1] is None
 
 
-def test_corrupt_ledger_degrades_to_empty(tmp_path):
+def test_legacy_listing_may_degrade_but_registration_must_not_overwrite_damage(tmp_path):
     lp = tmp_path / 'jobs.json'
     lp.write_text('{not json', encoding='utf-8')
     assert ledger.list_dirs(path=lp) == []
-    assert ledger.register(tmp_path, path=lp) is True      # 可自愈重建
+    with pytest.raises(ledger.LedgerProjectionError):
+        ledger.register(tmp_path, path=lp)
+    assert lp.read_bytes() == b'{not json'
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b"{", b"\xff", b'{"job_dirs": [] , "job_dirs": []}',
+    b'{"job_dirs": [], "_transaction_owners":{"lost":"invalid"}}',
+    b'{"job_dirs": [], "metadata":1e999}',
+    b'{"job_dirs": [], "metadata":NaN}',
+    b'{"job_dirs": ["missing", null]}', b'{"job_dirs": ["a\\u0000b"]}',
+])
+def test_every_mutation_preserves_invalid_ledger_bytes(tmp_path, raw):
+    path = tmp_path / "jobs.json"
+    path.write_bytes(raw)
+    for fn in (ledger.register, ledger.unregister, ledger.register_owned, ledger.unregister_owned,
+               ledger.release_registration_owner, ledger.ensure_registration_released):
+        args = () if fn in (ledger.register, ledger.unregister) else ("a" * 64,)
+        with pytest.raises(ledger.LedgerProjectionError):
+            fn(tmp_path / "job", *args, path=path)
+        assert path.read_bytes() == raw
+
+
+def test_cleanup_rechecks_only_confirmed_entries_and_preserves_owned_work(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.json"
+    stale, restored, owned, new = (tmp_path / name for name in ("old", "restored", "owned", "new"))
+    for directory in (stale, restored):
+        ledger.register(directory, path)
+    ledger.register_owned(owned, "a" * 32, path)
+    approved = [d for d, m in ledger.load_all(path) if m is None]
+    # While the user is reviewing, one manifest returns and a different job goes missing.
+    restored.mkdir()
+    (restored / "job.yaml").write_text("state: DONE", encoding="utf-8")
+    ledger.register(new, path)
+    payload = json.loads(path.read_bytes())
+    payload["notes"] = ["keep"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    writes = []
+    save = ledger._save_payload
+    monkeypatch.setattr(ledger, "_save_payload", lambda p, v: (writes.append(p), save(p, v)))
+    assert ledger.unregister_many(approved, missing_only=True, path=path) == 1
+    assert ledger.list_dirs(path) == [str(restored), str(owned), str(new)]
+    assert ledger.registration_state(owned, "a" * 32, path)["owned"]
+    assert json.loads(path.read_bytes())["notes"] == ["keep"]
+    assert ledger.unregister_many(approved, missing_only=True, path=path) == 0
+    assert writes == [path]
+
+
+def test_remove_selection_is_atomic_and_cannot_release_another_writer(tmp_path):
+    path = tmp_path / "jobs.json"
+    first, second, owned = (str(tmp_path / name) for name in ("first", "second", "owned"))
+    ledger.register(first, path)
+    ledger.register(second, path)
+    ledger.register_owned(owned, "b" * 32, path)
+    before = path.read_bytes()
+    for invalid in ([first, owned], [first, second, "unknown"], first, [first, first],
+                    [first, str(tmp_path / "absent")], [first, None], []):
+        with pytest.raises((ValueError, ledger.LedgerProjectionError)):
+            ledger.unregister_many(invalid, path=path)
+        assert path.read_bytes() == before
+    assert ledger.unregister_many([second, first], path=path) == 2
+    assert ledger.list_dirs(path) == [owned]
+
+
+@pytest.mark.parametrize("invalid", [b"", b"{", b"\xff", b'{"job_dirs": {}}',
+                                    b'{"job_dirs": ["old"], "job_dirs": []}'])
+def test_read_only_snapshot_differentiates_missing_and_corrupt_files(tmp_path, invalid):
+    path = tmp_path / "jobs.json"
+    assert ledger.read_job_snapshot(path) == ([], 0)
+    assert not path.exists()
+    path.write_bytes(invalid)
+    with pytest.raises(ledger.LedgerProjectionError):
+        ledger.read_job_snapshot(path)
+    assert path.read_bytes() == invalid
 
 
 def test_transaction_owner_never_removes_preexisting_entry(tmp_path):

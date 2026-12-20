@@ -56,6 +56,7 @@ def test_document_probe_imports_openpyxl_and_returns_version_evidence(monkeypatc
 
     assert 'openpyxl' in imported
     assert detail['openpyxl'] == real_import('openpyxl').__version__
+    assert detail['report_pdf_text'] == 'verified'
 
 
 @pytest.mark.parametrize('profile', ['full', 'no-charts'])

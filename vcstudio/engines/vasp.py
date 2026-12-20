@@ -19,7 +19,7 @@ from collections import OrderedDict
 
 from vcstudio.engines.calcspec import CalcSpec, EngineBackend, parse_structure
 from vcstudio.generate.incar_builder import incar_dict_to_str, parse_incar
-from vcstudio.generate.kpoints import kpoints_str, recommend_kpoints
+from vcstudio.generate.kpoints import kpoints_str, normalize_kpoints, recommend_kpoints
 from vcstudio.project.freeenergy import read_e0
 
 # 泛函 → VASP 关键字。GGA 类走 GGA=,meta-GGA 走 METAGGA=;未登记 → 不写 + warning。
@@ -174,7 +174,6 @@ class VaspBackend(EngineBackend):
 
     def generate_inputs(self, spec: CalcSpec, out_dir: str) -> dict:
         """生成 INCAR/KPOINTS/POSCAR 到 out_dir(POTCAR 用户自备,不在此生成)。"""
-        os.makedirs(out_dir, exist_ok=True)
         warnings: list = []
         struct = parse_structure(spec.structure)       # 校验结构 + 拿 cell(VASP4 冒泡)
         system = struct['comment'] or spec.extras.get('system', '')
@@ -189,24 +188,21 @@ class VaspBackend(EngineBackend):
                 raise ValueError('VASP 非周期分子工作流固定使用 Γ 点；kpoints 请置 None。')
             kpts = [1, 1, 1]
         elif spec.kpoints is not None:
-            if not isinstance(spec.kpoints, (tuple, list)) or len(spec.kpoints) != 3:
-                raise ValueError(f'VASP kpoints 必须是 3 个正整数，收到 {spec.kpoints!r}。')
-            kpts = [_positive_int(f'kpoints[{index}]', value)
-                    for index, value in enumerate(spec.kpoints)]
+            kpts = normalize_kpoints(spec.kpoints)
         else:
             kpts = recommend_kpoints(struct['cell'], 'bulk')
             warnings.append(
                 f'未指定 kpoints,已按 cell 推荐 {kpts}(建议自行做 k 点收敛测试)。')
 
-        files = []
-        for name, text in (('INCAR', incar_text),
-                           ('KPOINTS', kpoints_str(kpts)),
-                           ('POSCAR', spec.structure if spec.structure.endswith('\n')
-                            else spec.structure + '\n')):
-            path = os.path.join(out_dir, name)
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(text)
-            files.append(path)
+        from vcstudio.generate.input_bundle import write_inputs
+
+        contents = {
+            'INCAR': incar_text,
+            'KPOINTS': kpoints_str(kpts),
+            'POSCAR': spec.structure if spec.structure.endswith('\n') else spec.structure + '\n',
+        }
+        write_inputs(out_dir, contents)
+        files = [os.path.join(out_dir, name) for name in contents]
 
         warnings.append(
             'POTCAR 未生成:VASP 赝势库属用户自备;请用既有 POTCAR 拼接链补齐并核对 ENMAX≤ENCUT。')

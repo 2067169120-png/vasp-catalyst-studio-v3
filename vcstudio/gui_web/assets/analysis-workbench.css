@@ -1,5 +1,14 @@
 .analysis-workbench-page {
+  container: aw-page / inline-size;
   min-width: 0;
+}
+
+.aw-title-wrap,
+.aw-alert,
+.aw-inspector,
+.aw-field,
+.aw-authoring-heading {
+  overflow-wrap: anywhere;
 }
 
 .aw-header {
@@ -56,9 +65,7 @@
 .aw-stat small,
 .aw-stat b {
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .aw-stat small {
@@ -73,7 +80,7 @@
 
 .aw-layout {
   display: grid;
-  grid-template-columns: minmax(220px, 250px) minmax(0, 1fr) minmax(250px, 310px);
+  grid-template-columns: clamp(215px, 22%, 250px) minmax(0, 1fr) clamp(235px, 24%, 310px);
   gap: 10px;
   align-items: start;
   min-width: 0;
@@ -107,13 +114,90 @@
   padding: 8px;
 }
 
+.aw-registry-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.aw-registry-tools .ipt,
+.aw-registry-tools .btn,
+.aw-result-nav .btn {
+  min-width: 0;
+  min-height: 32px;
+  padding-inline: 8px;
+  font-size: 12px;
+}
+
+#aw-registry-search,
+#aw-registry-current {
+  grid-column: 1 / -1;
+}
+
+#aw-registry-current {
+  color: var(--accent-dark);
+  background: var(--accent-soft);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+#aw-registry-count {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.aw-result-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--rule);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.aw-result-nav,
+#aw-registry-search {
+  scroll-margin-top: 12px;
+}
+
+.aw-nav :focus-visible,
+.aw-result-nav .btn:focus-visible,
+.aw-table-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .aw-registry,
 .aw-template-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.aw-registry {
+  max-height: clamp(230px, 46vh, 560px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.aw-registry-match {
+  display: block;
+  margin-top: 4px;
+  color: var(--accent-dark);
+  font: 11px/1.4 var(--mono);
+  white-space: normal;
 }
 
 .aw-registry button,
@@ -126,10 +210,11 @@
   background: transparent;
   color: var(--ink);
   text-align: left;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 
-.aw-registry button:hover,
+.aw-registry button:hover:not(:disabled),
 .aw-template-list button:hover {
   border-color: var(--rule);
   background: var(--th-bg);
@@ -171,7 +256,12 @@
 
 .aw-registry button:disabled {
   cursor: not-allowed;
-  opacity: .72;
+  background: var(--surface-soft);
+  opacity: 1;
+}
+
+.aw-registry button:disabled[aria-current="true"] {
+  background: var(--accent-soft);
 }
 
 .aw-next-action {
@@ -277,6 +367,16 @@
   line-height: 1.35;
 }
 
+.aw-registry b {
+  font-size: 12px;
+}
+
+.aw-registry small,
+.aw-registry .aw-capability-status {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .aw-subhead {
   margin: 11px 0 5px;
   padding-top: 8px;
@@ -284,11 +384,18 @@
   font-size: 10px;
 }
 
+.aw-main {
+  container: aw-main / inline-size;
+}
+
 .aw-controls {
   display: grid;
-  grid-template-columns: repeat(4, minmax(110px, 1fr));
+  min-width: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 0;
   gap: 7px;
   padding: 8px;
+  border: 0;
   border-bottom: 1px solid var(--rule);
 }
 
@@ -302,11 +409,13 @@
 .aw-field label,
 .aw-field > span {
   color: var(--muted);
-  font-size: 9px;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .aw-field .ipt {
   width: 100%;
+  min-width: 0;
   min-height: 31px;
 }
 
@@ -322,7 +431,7 @@
 .aw-condition-fields {
   display: grid;
   grid-column: 1 / -1;
-  grid-template-columns: repeat(5, minmax(100px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
   gap: 7px;
   padding: 8px;
   border: 1px solid var(--rule);
@@ -379,9 +488,7 @@
 .aw-denominator small,
 .aw-denominator b {
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .aw-denominator small {
@@ -1112,7 +1219,42 @@
   outline-offset: 2px;
 }
 
-@media (max-width: 1180px) {
+/* Data mode and missing policy contain the longest translated options. */
+@container aw-main (min-width: 800px) {
+  .aw-controls {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 3fr) minmax(0, 3fr) minmax(0, 5fr);
+  }
+}
+
+@container aw-main (max-width: 680px) {
+  .aw-authoring-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .aw-denominator {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container aw-main (max-width: 489px) {
+  .aw-controls,
+  .aw-condition-fields,
+  .aw-reaction-evidence-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .aw-field-wide {
+    grid-column: auto;
+  }
+
+  .aw-authoring-heading {
+    flex-wrap: wrap;
+  }
+}
+
+/* The shell switches from a rail to a full sidebar at 1280px. Its remaining
+   content width determines whether the evidence inspector fits beside the form. */
+@container aw-page (max-width: 969px) {
   .aw-layout {
     grid-template-columns: minmax(200px, 230px) minmax(0, 1fr);
   }
@@ -1123,26 +1265,18 @@
 
   .aw-inspector-body {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
   }
 
   .aw-method-scroll {
     max-height: 220px;
   }
-
-  .aw-controls {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .aw-condition-fields {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
-@media (max-width: 959px) {
+@container aw-page (max-width: 769px) {
   .aw-header {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .aw-actions {
@@ -1168,8 +1302,20 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .aw-denominator {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+  .aw-registry {
+    max-height: clamp(180px, 36vh, 360px);
+  }
+
+  .aw-inspector-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 959px) {
+  .aw-registry-tools .ipt,
+  .aw-registry-tools .btn,
+  .aw-result-nav .btn {
+    min-height: 38px;
   }
 
   .aw-free-energy-metrics {
@@ -1180,30 +1326,34 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .aw-inspector-body {
-    grid-template-columns: 1fr;
-  }
-
-  .aw-reaction-evidence-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .aw-authoring-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .aw-table-scroll {
     max-height: 430px;
   }
 }
 
-@media (max-width: 520px) {
+@container aw-page (min-width: 490px) and (max-width: 769px) {
+  .aw-registry-tools {
+    grid-template-columns: minmax(0, 1fr) minmax(135px, .6fr) auto;
+  }
+
+  #aw-registry-search {
+    grid-column: 1;
+  }
+
+  #aw-registry-count {
+    grid-column: 1 / -2;
+  }
+}
+
+@container aw-page (max-width: 489px) {
   .aw-actions .btn {
     flex: 1 1 130px;
   }
 
-  .aw-status-strip,
-  .aw-controls,
+  .aw-stat:first-child {
+    grid-column: 1 / -1;
+  }
+
   .aw-registry,
   .aw-template-list,
   .aw-denominator,
@@ -1212,16 +1362,11 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
+}
+
+@media (max-width: 520px) {
   .aw-source-details li,
   .aw-kinetic-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .aw-field-wide {
-    grid-column: auto;
-  }
-
-  .aw-condition-fields {
     grid-template-columns: minmax(0, 1fr);
   }
 

@@ -1723,7 +1723,7 @@ def commit_import(source_root, out_root, project_name, selections, *,
 
             final_dst = final_root / rel_dst
             m = manifest_mod.new_manifest(
-                job_id=f'import-{project_stem}-{_safe_stem(candidate["name"])}-{int(time.time())}',
+                job_id=f'import-{uuid.uuid4().hex}',
                 system=candidate['name'], task_type=task_type,
                 calc_type='molecule' if role in {'gas_ref', 'molecule_ref'} else 'slab',
                 inputs={'imported_from': path, 'imported_files': copied,
@@ -1873,7 +1873,7 @@ def commit_import(source_root, out_root, project_name, selections, *,
         project = {
             'schema': 1, 'name': str(project_name).strip() or project_stem,
             'created_at': _now_iso(), 'root': str(final_root),
-            'import_source': str(source), 'members': final_members,
+            'import_source': str(source), 'members': final_members, 'work_mode': 'lis',
             'config_species': config_species,
             'config_species_evidence': config_species_evidence,
             'species_refs': molecule_energies, 'species_ref_jobs': molecule_jobs,
@@ -1885,9 +1885,13 @@ def commit_import(source_root, out_root, project_name, selections, *,
         adsorption_mod.save_project(stage, project)
         os.replace(stage, final_root)
         renamed = True
-        for row in imported:
-            if ledger_mod.register(row['path']):
-                registered_jobs.append(row['path'])
+        batch_register = getattr(ledger_mod, 'register_many', None)
+        if callable(batch_register):
+            registered_jobs = batch_register([row['path'] for row in imported])
+        else:
+            for row in imported:
+                if ledger_mod.register(row['path']):
+                    registered_jobs.append(row['path'])
         project_registered = bool(adsorption_mod.register_project(project_path))
         return {'ok': True, 'project_path': str(project_path),
                 'project_name': project['name'], 'project': project,
@@ -1911,6 +1915,13 @@ def commit_import(source_root, out_root, project_name, selections, *,
             else:
                 rollback_errors.append('项目注册回滚失败:注入模块无 unregister_project')
         unregister_job = getattr(ledger_mod, 'unregister', None)
+        batch_remove = getattr(ledger_mod, 'unregister_many', None)
+        if registered_jobs and callable(batch_remove):
+            try:
+                batch_remove(registered_jobs)
+            except Exception as rollback_exc:           # noqa: BLE001
+                rollback_errors.append(f'作业台账回滚失败:{rollback_exc}')
+            registered_jobs = []
         for job_path in reversed(registered_jobs):
             if not callable(unregister_job):
                 rollback_errors.append('作业台账回滚失败:注入模块无 unregister')

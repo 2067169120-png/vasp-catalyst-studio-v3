@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from vcstudio.shared.digests import sha256_file as _sha256_file
 from vcstudio.generate import method_recipes
 from vcstudio.shared.config import user_config_dir
 
@@ -47,14 +48,6 @@ class MethodRecipePublishError(RuntimeError):
 
 def default_transaction_dir() -> Path:
     return user_config_dir() / TRANSACTION_DIR
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _path_id(target: Path) -> str:

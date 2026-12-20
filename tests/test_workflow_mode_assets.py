@@ -185,8 +185,9 @@ def test_adsorption_entry_distinguishes_one_stop_from_generic_quartet_submit():
     assert '通用快速提交：已有完整四件套' in html
     assert '不会自动建立吸附能项目' in html
     assert '通用快速提交：已有四件套' in dashboard
-    assert "card.getAttribute('data-open') !== '1'" in project
-    assert "head.click()" in project
+    assert "VCS.ui?.setAccordionOpen?.(card, wanted, true)" in project
+    assert "source:'adsorption-quartets', focusSelector:'#qs-add-dir'" in project
+    assert "head.click()" not in project
 
 
 def test_user_facing_assets_never_call_managed_workflow_automatic_driving():

@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
-import hashlib
 import importlib
 import json
 import os
@@ -23,6 +22,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import unquote, urlsplit
+
+from vcstudio.shared.digests import sha256_file as _file_sha256
 
 
 SUPPORTED_PROFILES = ('full', 'no-charts', 'lite', 'journey')
@@ -101,14 +102,6 @@ def _inside(root: Path, path: Path) -> bool:
     except ValueError:
         return False
     return True
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open('rb') as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _journey_error(exc: Exception, root: Path) -> str:
@@ -286,7 +279,14 @@ def run_bridge_journey(*, journey_root: Path | None = None) -> dict:
                     raise RuntimeError('registered jobs are not visible through Api.list_jobs')
                 if any(row.get('project_id') != state['project_id'] for row in rows):
                     raise RuntimeError('visible jobs are not bound to the registered project')
-                return {'visible_jobs': len(rows), 'states': sorted({row['state'] for row in rows})}
+                dashboard = api.dashboard_snapshot()
+                counts = dashboard['jobs']
+                if (counts['total'] != len(rows) or counts['stale'] or counts['error']
+                        or {item['id'] for item in counts['recent']} != expected
+                        or not dashboard['overview']['ok']):
+                    raise RuntimeError('dashboard does not match the isolated ledger')
+                return {'visible_jobs': len(rows), 'states': sorted({row['state'] for row in rows}),
+                        'dashboard_jobs': counts['total']}
 
             _journey_phase(report, root, 'jobs-visible', check_jobs)
 
@@ -599,6 +599,23 @@ def _probe_molecule_and_document_modules() -> dict:
     if not reportlab_bytes.getvalue().startswith(b'%PDF'):
         raise RuntimeError('ReportLab failed to produce a PDF')
 
+    # 使用产品渲染器和冻结路径下的字体，核验可检索中文和列表符号。
+    from vcstudio.project.report_documents import generate_pdf
+    with tempfile.TemporaryDirectory(prefix='vcs-pdf-check-') as directory:
+        path = generate_pdf({
+            'title': 'VCS',
+            'sections': [{'title': '检查', 'blocks': [
+                {'type': 'bullets', 'items': ['Test item']},
+                {'type': 'paragraph', 'text': 'ΔE = E(slab+ads) − E(slab) − E(ref) · Li₂S₈'},
+            ]}],
+        }, Path(directory) / 'report.pdf')
+        with path.open('rb') as stream:
+            text = pypdf.PdfReader(stream).pages[0].extract_text() or ''
+        if not all(fragment in text for fragment in ('检查', '•', 'Test item')):
+            raise RuntimeError('report PDF did not preserve its text and list marker')
+        if 'ΔE=E(slab+ads)−E(slab)−E(ref)·Li₂S₈' not in ''.join(text.split()):
+            raise RuntimeError('report PDF did not preserve scientific notation')
+
     openpyxl = importlib.import_module('openpyxl')
     workbook = openpyxl.Workbook()
     worksheet = workbook.active
@@ -624,6 +641,7 @@ def _probe_molecule_and_document_modules() -> dict:
         'docx': _module_version(docx),
         'pypdf': _module_version(pypdf),
         'reportlab': _module_version(reportlab),
+        'report_pdf_text': 'verified',
         'openpyxl': _module_version(openpyxl),
     }
 

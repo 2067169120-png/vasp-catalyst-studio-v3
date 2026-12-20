@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import math
 import os
-import shutil
+from pathlib import Path
 from collections import OrderedDict
 
 from vcstudio.generate.poscar import read_poscar, parse_poscar_species, read_cell_vectors
-from vcstudio.generate.potcar import build_potcar, max_enmax, potcar_provenance
-from vcstudio.generate.kpoints import recommend_kpoints, kpoints_str
+from vcstudio.generate.input_bundle import write_inputs
+from vcstudio.generate.potcar import POTCAR_VARIANT, _resolve_root, load_potcar_bundle
+from vcstudio.generate.kpoints import recommend_kpoints, kpoints_str, normalize_kpoints
 from vcstudio.generate.incar_builder import (
     parse_incar, validate_and_complete_incar, incar_dict_to_str,
 )
@@ -30,6 +31,10 @@ def _coerce_incar(incar):
     """
     if isinstance(incar, dict):
         return OrderedDict((str(k).upper(), v) for k, v in incar.items()), None
+    if isinstance(incar, os.PathLike):
+        # PathLike 明确指定了文件。缺失或不可读时不能把路径当成 INCAR 正文。
+        text = read_poscar(incar)
+        return parse_incar(text), text
     if isinstance(incar, str):
         text = read_poscar(incar) if os.path.isfile(incar) else incar
         return parse_incar(text), text
@@ -75,19 +80,35 @@ def build_job_dir(poscar_path, incar, out_dir, *,
         raise ValueError(
             'execution_environment 只能由服务端在选定可核验集群 profile '
             '后绑定；builder 不接受计划运行环境')
-    content = read_poscar(poscar_path)
+    # 解析与交付使用同一份快照，原始字节（含换行）直接写回 POSCAR。
+    source = Path(poscar_path).read_bytes()
+    content = source.decode('utf-8')
     elements, counts = parse_poscar_species(content)
     if not elements:
         raise ValueError(
             'POSCAR 缺元素符号行(VASP4 或畸形),无法生成 POTCAR/MAGMOM;'
             '请补第6行元素符号(VASP5 格式)。')
 
+    cell = read_cell_vectors(content)
+    kpts = (normalize_kpoints(kpoints) if kpoints is not None
+            else recommend_kpoints(cell, calc_type))
     incar_dict, original_text = _coerce_incar(incar)
+    root = _resolve_root(lib_root)
+    potentials = load_potcar_bundle(elements, root)
+    target = Path(out_dir) / 'POTCAR'
+    if target.is_file():
+        target, library = target.resolve(), Path(root).resolve()
+        # 同时保护未被本次选用的库变体，以及经符号链接指向作业目录的源文件。
+        if (any(target.parent == library / name for name in POTCAR_VARIANT.values())
+                or any((library / row['variant'] / 'POTCAR').resolve() == target
+                       for row in potentials.provenance)):
+            raise ValueError('作业输出会覆盖赝势库中的 POTCAR，请选择其他目录。')
 
     completions, warnings = OrderedDict(), []
     if validate:
         completions, warnings = validate_and_complete_incar(
-            incar_dict, elements, counts, lib_root, force_encut=force_encut)
+            incar_dict, elements, counts, lib_root, force_encut=force_encut,
+            max_enmax_ev=potentials.max_enmax)
 
     # ENCUT(仅供 POTCAR 的 ENMAX≤ENCUT 检查;从不写入 INCAR)。用成员判断避免把
     # 用户 ENCUT=0 等假值吞掉;三种来源互斥:用户显式 > 校验补全 > (无则)VASP 默认 max ENMAX。
@@ -96,37 +117,26 @@ def build_job_dir(poscar_path, incar, out_dir, *,
         try:
             if isinstance(raw_encut, bool):   # .TRUE./.FALSE. 被 parse 成 bool,非合法 ENCUT
                 raise ValueError
-            encut = int(float(raw_encut))
-        except (TypeError, ValueError):
+            encut = float(raw_encut)
+            if not math.isfinite(encut) or encut <= 0:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
             raise ValueError(
-                f'INCAR 的 ENCUT 非数字: {raw_encut!r};请提供数值(如 ENCUT = 500)。')
+                f'INCAR 的 ENCUT 必须是正有限数: {raw_encut!r};请提供数值(如 ENCUT = 500)。')
     elif 'ENCUT' in completions:
         encut = int(completions['ENCUT'])
     else:
         # validate=False 且用户未写 ENCUT:VASP 默认取 max ENMAX,用它检查即等价放行
-        encut = int(math.ceil(max_enmax(elements, lib_root)))
+        encut = math.ceil(potentials.max_enmax)
 
-    potcar_text = build_potcar(elements, encut=encut, lib_root=lib_root)
-
-    kpts = list(kpoints) if kpoints is not None else \
-        recommend_kpoints(read_cell_vectors(content), calc_type)
-
+    potcar_text = potentials.checked_text(encut)
     incar_out = _render_incar(original_text, incar_dict, completions, system_name)
 
     task_type = _infer_task_type(incar_dict)
     # 方法学顾问(warn-only;项目页已有,单作业生成同样要抓 LDIPOL/ISMEAR/ISPIN 类
     # "不崩但算错"的坑——多数人先逐个 slab 建模,这里正是最常见路径)
     warnings += _single_job_advisories(incar_dict, calc_type, elements, counts,
-                                       read_cell_vectors(content), content)
-
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, 'INCAR'), 'w', encoding='utf-8') as f:
-        f.write(incar_out)
-    with open(os.path.join(out_dir, 'POTCAR'), 'w', encoding='utf-8') as f:
-        f.write(potcar_text)
-    with open(os.path.join(out_dir, 'KPOINTS'), 'w', encoding='utf-8') as f:
-        f.write(kpoints_str(kpts))
-    shutil.copyfile(poscar_path, os.path.join(out_dir, 'POSCAR'))
+                                       cell, content)
 
     from vcstudio.generate.method_recipe import builder_recipe, validate_method_recipe
     recipe = (validate_method_recipe(method_recipe) if method_recipe is not None else
@@ -136,6 +146,12 @@ def build_job_dir(poscar_path, incar, out_dir, *,
                   kpoints_source=('explicit' if kpoints is not None else 'recommended'),
                   extra={'force_encut': force_encut},
               ))
+    write_inputs(out_dir, {
+        'INCAR': incar_out,
+        'POTCAR': potcar_text,
+        'KPOINTS': kpoints_str(kpts),
+        'POSCAR': source,
+    })
     return {'ok': True, 'out_dir': str(out_dir), 'warnings': warnings,
             'kpoints': kpts, 'elements': elements,
             # 附加回传(向后兼容的新增键):manifest/预览用
@@ -143,7 +159,7 @@ def build_job_dir(poscar_path, incar, out_dir, *,
             # 任务类型按 INCAR 推断(NSW=0→static 等):收敛判定按类型分流的前提
             'task_type': task_type, 'method_recipe': recipe,
             # 赝势身份溯源(审查#2):variant/TITEL/ENMAX 供 manifest 落档
-            'potcar': potcar_provenance(elements, lib_root)}
+            'potcar': potentials.provenance}
 
 
 def _infer_task_type(incar_dict) -> str:

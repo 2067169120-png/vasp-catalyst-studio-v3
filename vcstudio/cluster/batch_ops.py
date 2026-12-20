@@ -1,11 +1,4 @@
-"""批量远程操作线程体(UI 无关):连接→逐作业操作→结果列表。
-
-从 gui/jobs_tab.py 搬出,Tk 与 gui_web 两个 GUI 共用。
-本模块绝不 import Tk/webview 等 GUI 框架;paramiko 延迟导入。
-返回统一 {'needs_trust': bool, 'message': str, 'results'|'jobs': list}。
-needs_trust=True 时透传 fingerprint/algorithm/host,供界面展示并精确 pin。
-中文注释允许,英文标识符。
-"""
+"""批量远程操作线程体。Tk 与 gui_web 共用，串行复用连接，延迟导入 paramiko。"""
 from __future__ import annotations
 
 import inspect
@@ -14,591 +7,467 @@ import posixpath
 import re
 
 from vcstudio.cluster import submitter
-from vcstudio.cluster.connection import open_client, close_quiet, ConnectError
+from vcstudio.cluster.batch_results import BatchFailures, cancellation_result, mutation_note, refresh_note
+from vcstudio.cluster.connection import ConnectError, close_quiet, open_client
 from vcstudio.cluster.schedulers import get_dialect
 from vcstudio.shared import manifest as manifest_mod
 
 
-def _trust_payload(error: ConnectError, **empty) -> dict:
-    """把连接层 missing_host_key 捕获的真实 key 证据原样透传。"""
-    empty.update({
-        'needs_trust': True,
-        'message': str(error),
-        'fingerprint': getattr(error, 'fingerprint', ''),
-        'algorithm': getattr(error, 'algorithm', ''),
-        'host': getattr(error, 'host', ''),
-    })
-    return empty
+def _host_evidence(error: ConnectError) -> dict:
+    """仅透传连接层捕获的真实主机密钥证据。"""
+    return {key: getattr(error, key, '') for key in ('fingerprint', 'algorithm', 'host')}
 
 
-# ── 后台线程体(不碰 Tk) ─────────────────────────────────────────────────────
+def _connected(prof, pw, trust_new, run, *, use_sftp=False, **empty):
+    """只在建立连接时处理主机确认。操作及会话初始化失败不得伪装成空结果。"""
+    try:
+        client, jump = open_client(prof, pw, trust_new=trust_new)
+    except ConnectError as exc:
+        if exc.needs_trust:
+            return {'needs_trust': True, 'message': str(exc), **_host_evidence(exc),
+                    **(empty or {'results': []})}
+        raise RuntimeError(str(exc)) from exc
+
+    try:
+        if not use_sftp:
+            return run(client)
+        sftp = client.open_sftp()
+        try:
+            return run(client, sftp)
+        finally:
+            # 断开时关闭通道可能再次报错，不能覆盖已完成的作业及恢复信息。
+            close_quiet(sftp)
+    finally:
+        close_quiet(client, jump)
+
+
+# 输入和清单形状错误只影响当前作业。调度器快照获取等整批操作不在此捕获。
+_INPUT_ERRORS = (ValueError, TypeError, AttributeError, LookupError, OverflowError, OSError)
+
+
 def _job_errors():
-    """单作业可失败的异常集:一条作业出错(含连接抖动的 SSHException)只失败那一条,
-    不打断整批。paramiko 延迟导入,保持本模块可在无 paramiko 环境导入。"""
     from paramiko.ssh_exception import SSHException
-    return (ValueError, RuntimeError, OSError, SSHException)
+    return (*_INPUT_ERRORS, RuntimeError, EOFError, SSHException)
+
+
+def _mutate_batch(prof, pw, dirs, trust_new, action, mutate, *, use_sftp=False):
+    """每个目录只调用一次适配器，按原顺序报告提交、续算或改参的结果。"""
+    def run(client, sftp=None):
+        results = []
+        receipts = []
+        failures = BatchFailures()
+        for index, directory in enumerate(dirs):
+            try:
+                manifest = mutate(client, sftp, directory)
+                note = mutation_note(action, manifest)
+            except _job_errors() as exc:
+                results.append((directory, False, failures.record(index, exc)))
+            else:
+                results.append((directory, True, note))
+                if action == 'submit':
+                    # Keep the accepted identity even if job.yaml is replaced before
+                    # the project allow-list can be saved. Never parse localized notes.
+                    receipts.append({
+                        'index': index, 'scheduler_job_id': str(manifest['scheduler_job_id']),
+                        'attempt_id': submitter.public_attempt_id(manifest),
+                        'replayed': bool(manifest.get('_submission_replayed'))})
+        payload = {'needs_trust': False, 'results': results}
+        if receipts:
+            payload['submission_receipts'] = receipts
+        return failures.apply(payload)
+
+    return _connected(prof, pw, trust_new, run, use_sftp=use_sftp)
+
+
+def _submission_conflicts(prof, dirs):
+    """整批预检。每个冲突组只展开一次路径，避免序列化时生成平方级的响应。"""
+    planned = {}
+    for index, directory in enumerate(dirs):
+        try:
+            remote = posixpath.normpath(submitter.planned_remote_dir(prof, directory))
+        except (ValueError, TypeError, OSError, AttributeError):
+            continue  # 单作业的详细输入错误仍由 submit_job/preflight 返回。
+        planned.setdefault(remote, []).append(index)
+
+    details = {}
+    for remote, indices in planned.items():
+        if len(indices) > 1:
+            paths = ', '.join(str(dirs[i]) for i in indices)
+            details[indices[0]] = f'：{remote} ← {paths}'
+            for i in indices[1:]:
+                details[i] = f'：{remote}'
+    if not details:
+        return None
+    message = ('整批未提交：多个本地作业映射到同一远程目录，可能互相覆盖。'
+               '请重命名作业目录或设置不同 remote_namespace')
+    return [(d, False, message + details.get(i, '')) for i, d in enumerate(dirs)]
 
 
 def submit_batch(prof, pw, dirs, trust_new, *, idempotency_key=None):
     dirs = list(dirs)
-    # 整批联网前解析远程目标。不同本地目录（或同一路径被重复选中）若映射到同一个
-    # remote_dir，后上传者会覆盖先上传者并产生两个同目录作业，必须整批 fail closed。
-    planned = {}
-    for d in dirs:
-        try:
-            remote = posixpath.normpath(submitter.planned_remote_dir(prof, d))
-        except (ValueError, TypeError, OSError, AttributeError):
-            continue                     # 单作业的详细输入错误仍由 submit_job/preflight 返回
-        planned.setdefault(remote, []).append(str(d))
-    conflicts = {remote: paths for remote, paths in planned.items() if len(paths) > 1}
+    conflicts = _submission_conflicts(prof, dirs)
     if conflicts:
-        detail = '；'.join(
-            f'{remote} ← {", ".join(paths)}' for remote, paths in conflicts.items())
-        message = ('整批未提交：多个本地作业映射到同一远程目录，可能互相覆盖。'
-                   f'请重命名作业目录或设置不同 remote_namespace：{detail}')
-        return {'needs_trust': False,
-                'results': [(d, False, message) for d in dirs]}
+        return {'needs_trust': False, 'results': conflicts}
+
+    # 未提供操作标识时保留历史四参数适配器接口。
+    options = {'idempotency_key': idempotency_key} if idempotency_key else {}
+
+    def submit(client, sftp, directory):
+        return submitter.submit_job(client, sftp, prof, directory, **options)
+
+    return _mutate_batch(prof, pw, dirs, trust_new, 'submit', submit, use_sftp=True)
+
+
+def _render_note(directory):
+    """本地结构图是附加结果，不能把已经完成的下载改判为失败。"""
     try:
-        client, jump = open_client(prof, pw, trust_new=trust_new)
-    except ConnectError as e:
-        if e.needs_trust:
-            return _trust_payload(e, results=[])
-        raise RuntimeError(str(e))
-    results = []
-    busy_count = 0
-    recovery_count = 0
-    recovery_job_ids = []
-    try:
-        sftp = client.open_sftp()
-        for d in dirs:
-            try:
-                if idempotency_key:
-                    m = submitter.submit_job(
-                        client, sftp, prof, d, idempotency_key=idempotency_key)
-                else:
-                    # Preserve the historical injectable four-argument seam;
-                    # production web calls always provide their operation id.
-                    m = submitter.submit_job(client, sftp, prof, d)
-                verb = '已确认提交' if m.get('_submission_replayed') else '已提交'
-                results.append((d, True, f"{verb},作业号 {m['scheduler_job_id']}"))
-            except submitter.JobOperationBusy as e:
-                busy_count += 1
-                results.append((d, False, str(e)))
-            except submitter.UnknownRemoteSubmission as e:
-                recovery_count += 1
-                if e.scheduler_job_id:
-                    recovery_job_ids.append(e.scheduler_job_id)
-                results.append((d, False, str(e)))
-            except _job_errors() as e:
-                results.append((d, False, str(e)))
-        sftp.close()
-    finally:
-        close_quiet(client, jump)
-    payload = {'needs_trust': False, 'results': results}
-    if busy_count:
-        payload.update({
-            'ok': False,
-            'busy': True,
-            'code': 'job_busy',
-            'busy_count': busy_count,
-        })
-    if recovery_count:
-        payload.update({
-            'ok': False,
-            'code': 'unknown_remote_submission',
-            'requires_manual_recovery': True,
-            'recovery_count': recovery_count,
-        })
-        if recovery_job_ids:
-            payload['scheduler_job_ids'] = recovery_job_ids
-    return payload
+        from vcstudio.external import povray_render
+
+        figs_dir = os.path.join(directory, 'figs')
+        result = povray_render.render_poscar_views(
+            os.path.join(directory, 'CONTCAR'), figs_dir,
+            os.path.basename(os.path.normpath(directory)))
+        if result['ok']:
+            return f',结构图 ✓ → {figs_dir}'
+        error = str(result['error'])
+    except Exception as exc:  # 可选渲染器独立于下载及最终证据写入。
+        error = str(exc) or type(exc).__name__
+    return f',结构图跳过({error[:60]})'
 
 
 def fetch_batch(prof, pw, dirs, trust_new, files=None):
-    """Fetch selected jobs in one SSH session.
+    """默认由各作业的 manifest 选文件。手选清单即便是迭代器也适用于整批。"""
+    selected = list(files) if files is not None else None
+    render_indices = []
 
-    ``files=None`` deliberately stays ``None`` for every job so submitter can
-    inspect that directory's manifest and choose DOS/能带/Bader/ELF/功函数/AIMD
-    outputs independently.  An explicit list remains the user's manual
-    override and is applied to every selected job.
-    """
-    try:
-        client, jump = open_client(prof, pw, trust_new=trust_new)
-    except ConnectError as e:
-        if e.needs_trust:
-            return _trust_payload(e, results=[])
-        raise RuntimeError(str(e))
-    results = []
-    try:
-        sftp = client.open_sftp()
-        for d in dirs:
+    def fetch(client, sftp):
+        results = []
+        for directory in dirs:
             try:
                 submitter.assert_profile_binding(
-                    prof, d, '拉回结果', allow_legacy_read=True)
-                # fetch_results 内再用同一 profile 对读到的 manifest 做硬校验，
-                # 避免外层检查与真正 SFTP 下载之间 job.yaml 被换代的 TOCTOU。
+                    prof, directory, '拉回结果', allow_legacy_read=True)
+                # 下载时复查同一 profile 和实际读取的 manifest，防止两次检查间换代。
                 fetched, missing = submitter.fetch_results(
-                    client, sftp, d, files=files, profile=prof)
+                    client, sftp, directory, files=selected, profile=prof)
                 msg = '已拉回 ' + ('、'.join(fetched) if fetched else '(无)')
                 if missing:
                     msg += f'(远端缺 {"、".join(missing)})'
-                if 'CONTCAR' in fetched:                 # 全自动渲结构图(缓存,失败跳过)
-                    from vcstudio.external import povray_render
-                    figs_dir = os.path.join(d, 'figs')
-                    rr = povray_render.render_poscar_views(
-                        os.path.join(d, 'CONTCAR'), figs_dir,
-                        os.path.basename(os.path.normpath(d)))
-                    msg += (f',结构图 ✓ → {figs_dir}' if rr['ok']
-                            else f",结构图跳过({rr['error'][:60]})")
-                results.append((d, bool(fetched), msg))
-            except _job_errors() as e:
-                results.append((d, False, str(e)))
-        sftp.close()
-    finally:
-        close_quiet(client, jump)
-    return {'needs_trust': False, 'results': results}
+                if 'CONTCAR' in fetched:
+                    render_indices.append(len(results))
+                results.append((directory, bool(fetched), msg))
+            except _job_errors() as exc:
+                results.append((directory, False, str(exc) or type(exc).__name__))
+        return {'needs_trust': False, 'results': results}
+
+    payload = _connected(prof, pw, trust_new, fetch, use_sftp=True)
+    # 先完成全部传输并释放连接，再按原顺序渲染，避免长时间占用远程会话。
+    for index in render_indices:
+        directory, ok, msg = payload['results'][index]
+        payload['results'][index] = (directory, ok, msg + _render_note(directory))
+    return payload
+
+
+def _continuable(manifest, allow_round_limit_override):
+    if (not manifest or manifest.get('state') not in submitter.CONTINUE_TERMINAL_STATES
+            or not submitter.valid_scheduler_job_id(manifest.get('scheduler_job_id'))
+            or str(manifest.get('task_type') or '') == 'neb'):
+        return False
+    results = manifest.get('results') or {}
+    diagnosis = results.get('diagnosis') or {}
+    if diagnosis.get('restartable') is not True:
+        return False
+    rounds = submitter._continue_rounds(results)
+    return allow_round_limit_override or rounds < submitter.CONTINUE_MAX_ROUNDS
 
 
 def filter_continuable(dirs, *, allow_round_limit_override=False):
-    """本地预筛(证据都在 job.yaml):终态 + diagnosis.restartable。
-
-    返回 (可续算 dirs, 跳过数)。避免把整批原样送去连接后逐个失败刷屏,且不对仍在跑的
-    作业出手(与 submitter.continue_from_contcar 的状态门一致)。自动托管保持三轮硬上限；
-    只有已经经过本地显式确认的人工入口才可把 ``allow_round_limit_override`` 设为 True。
-    这只放宽轮次，不绕过终态、诊断、CONTCAR、几何、profile 或幂等门禁。
-    """
+    """仅本地预筛。显式人工确认只放宽轮次上限，损坏的诊断或轮次一律跳过。"""
     eligible, skipped = [], 0
-    for d in dirs:
-        m = manifest_mod.load_manifest(d)
-        res = (m or {}).get('results') or {}
-        dgn = res.get('diagnosis') or {}
-        rounds = int(res.get('continue_rounds', 0))
-        if (m is not None
-                and m.get('state') in submitter.CONTINUE_TERMINAL_STATES
-                and submitter.valid_scheduler_job_id(m.get('scheduler_job_id'))
-                and str(m.get('task_type') or '') != 'neb'
-                and dgn.get('restartable')
-                and (allow_round_limit_override
-                     or rounds < submitter.CONTINUE_MAX_ROUNDS)):
-            eligible.append(d)
-        else:
-            skipped += 1
+    for directory in dirs:
+        try:
+            if _continuable(manifest_mod.load_manifest(directory), allow_round_limit_override):
+                eligible.append(directory)
+                continue
+        except _INPUT_ERRORS:
+            pass
+        skipped += 1
     return eligible, skipped
+
+
+def _repair_preflight(dirs, options, cas_by_job, correction_by_job):
+    """按 CAS、correction 顺序整批复证，保留校验过的原始绑定交给作业锁内再次校验。"""
+    try:
+        # 按真实调用方式检查，包括仅限位置的参数。绝不通过试调或重试探测。
+        inspect.signature(submitter.continue_from_contcar).bind(None, None, None, **options)
+    except (TypeError, ValueError):
+        message = ('续算适配器不支持修复 CAS/correction 门禁，已在连接前拒绝；'
+                   '请升级适配器后重试')
+        return {}, {'ok': False, 'needs_trust': False, 'error': message,
+                    'results': [(d, False, message) for d in dirs]}
+
+    bindings = {}
+    guards = (
+        ('expected_cas', cas_by_job, '续算修复 CAS'),
+        ('correction_binding', correction_by_job, '续算 correction'),
+    )
+    for param, mapping, label in guards:
+        if mapping is None:
+            continue
+        rejected = []
+        for directory in dirs:
+            try:
+                key = str(directory)
+                expected = (mapping.get(os.path.realpath(directory)) or mapping.get(key)
+                            if isinstance(mapping, dict) else None)
+                if expected is None:
+                    raise ValueError(f'{label} 未绑定当前作业，未建立远程连接')
+                if param == 'expected_cas':
+                    submitter.assert_repair_content_cas(directory, expected)
+                else:
+                    submitter.assert_repair_correction_binding(expected, options['idempotency_key'])
+                bindings.setdefault(key, {})[param] = expected
+            except (*_INPUT_ERRORS, RuntimeError) as exc:
+                rejected.append((directory, False, str(exc)))
+        if rejected:
+            return {}, {'ok': False, 'needs_trust': False, 'results': rejected,
+                        'error': f'{label} 预检失败，未建立远程连接'}
+    return bindings, None
 
 
 def continue_batch(prof, pw, dirs, trust_new, *, idempotency_key=None,
                    allow_round_limit_override=False,
                    expected_cas_by_job=None,
                    expected_correction_by_job=None):
-    """CONTCAR 续算批量线程体。
+    """自动续算保留轮次上限。修复预检失败时整批不连接，不降级为无门禁调用。"""
+    guarded = expected_cas_by_job is not None or expected_correction_by_job is not None
+    options = {}
+    if idempotency_key or guarded:
+        options = {
+            'max_rounds': None if allow_round_limit_override else submitter.CONTINUE_MAX_ROUNDS,
+            'idempotency_key': idempotency_key,
+            'expected_cas': None,
+            'correction_binding': None,
+        }
+    elif allow_round_limit_override:
+        options['max_rounds'] = None
 
-    自动调用保留三轮上限；显式人工确认入口可仅放宽该上限，其他科学/状态门不变。
-    带 trajectory 修复证据时，CAS/correction 必须在连接前逐作业复证，且底层
-    adapter 必须显式支持相应参数；旧 adapter 不能静默降级为无门禁续算。
-    """
-    guarded_parameters = []
-    if expected_cas_by_job is not None:
-        guarded_parameters.append('expected_cas')
-    if expected_correction_by_job is not None:
-        guarded_parameters.append('correction_binding')
-    if guarded_parameters:
-        try:
-            parameters = inspect.signature(
-                submitter.continue_from_contcar).parameters
-            accepts_kwargs = any(
-                item.kind is inspect.Parameter.VAR_KEYWORD
-                for item in parameters.values())
-            missing = [name for name in guarded_parameters
-                       if name not in parameters and not accepts_kwargs]
-        except (TypeError, ValueError):
-            missing = guarded_parameters
-        if missing:
-            message = (
-                '续算适配器不支持修复 CAS/correction 门禁，已在连接前拒绝；'
-                '请升级适配器后重试')
-            return {
-                'ok': False,
-                'needs_trust': False,
-                'results': [(d, False, message) for d in dirs],
-                'error': message,
-            }
-    if expected_cas_by_job is not None:
-        rejected = []
-        for d in dirs:
-            expected = (expected_cas_by_job.get(os.path.realpath(d))
-                        or expected_cas_by_job.get(str(d))
-                        if isinstance(expected_cas_by_job, dict) else None)
-            try:
-                if expected is None:
-                    raise ValueError('续算修复 CAS 未绑定当前作业，未建立远程连接')
-                submitter.assert_repair_content_cas(d, expected)
-            except (OSError, ValueError, RuntimeError) as exc:
-                rejected.append((d, False, str(exc)))
-        if rejected:
-            return {'ok': False, 'needs_trust': False, 'results': rejected,
-                    'error': '续算修复 CAS 预检失败，未建立远程连接'}
-    if expected_correction_by_job is not None:
-        rejected = []
-        for d in dirs:
-            expected = (expected_correction_by_job.get(os.path.realpath(d))
-                        or expected_correction_by_job.get(str(d))
-                        if isinstance(expected_correction_by_job, dict) else None)
-            try:
-                submitter.assert_repair_correction_binding(
-                    expected, idempotency_key)
-            except (OSError, ValueError, RuntimeError) as exc:
-                rejected.append((d, False, str(exc)))
-        if rejected:
-            return {'ok': False, 'needs_trust': False, 'results': rejected,
-                    'error': '续算 correction 预检失败，未建立远程连接'}
-    try:
-        client, jump = open_client(prof, pw, trust_new=trust_new)
-    except ConnectError as e:
-        if e.needs_trust:
-            return _trust_payload(e, results=[])
-        raise RuntimeError(str(e))
-    results = []
-    busy_count = 0
-    recovery_count = 0
-    recovery_job_ids = []
-    try:
-        for d in dirs:
-            try:
-                expected_cas = None
-                if isinstance(expected_cas_by_job, dict):
-                    expected_cas = (expected_cas_by_job.get(os.path.realpath(d))
-                                    or expected_cas_by_job.get(str(d)))
-                correction_binding = None
-                if isinstance(expected_correction_by_job, dict):
-                    correction_binding = (
-                        expected_correction_by_job.get(os.path.realpath(d))
-                        or expected_correction_by_job.get(str(d)))
-                if (expected_correction_by_job is not None
-                        and correction_binding is None):
-                    raise ValueError(
-                        '续算 correction intent 未绑定当前作业，未执行远程操作')
-                if (idempotency_key or expected_cas is not None
-                        or correction_binding is not None):
-                    m = submitter.continue_from_contcar(
-                        client, prof, d,
-                        max_rounds=(None if allow_round_limit_override
-                                    else submitter.CONTINUE_MAX_ROUNDS),
-                        idempotency_key=idempotency_key,
-                        expected_cas=expected_cas,
-                        correction_binding=correction_binding)
-                else:
-                    # Preserve the historical injectable three-argument seam.
-                    if allow_round_limit_override:
-                        m = submitter.continue_from_contcar(
-                            client, prof, d, max_rounds=None)
-                    else:
-                        m = submitter.continue_from_contcar(client, prof, d)
-                verb = '已确认续算' if m.get('_continue_replayed') else '已续算重投'
-                results.append((d, True, f"{verb},新作业号 {m['scheduler_job_id']}"))
-            except submitter.JobOperationBusy as e:
-                busy_count += 1
-                results.append((d, False, str(e)))
-            except submitter.UnknownRemoteJobOperation as e:
-                recovery_count += 1
-                if e.scheduler_job_id:
-                    recovery_job_ids.append(e.scheduler_job_id)
-                results.append((d, False, str(e)))
-            except _job_errors() as e:
-                results.append((d, False, str(e)))
-    finally:
-        close_quiet(client, jump)
-    payload = {'needs_trust': False, 'results': results}
-    if busy_count:
-        payload.update({
-            'ok': False, 'busy': True, 'code': 'job_busy',
-            'busy_count': busy_count,
-        })
-    if recovery_count:
-        payload.update({
-            'ok': False, 'code': 'unknown_remote_job_operation',
-            'requires_manual_recovery': True,
-            'recovery_count': recovery_count,
-        })
-        if recovery_job_ids:
-            payload['scheduler_job_ids'] = recovery_job_ids
-    return payload
+    if guarded:
+        dirs = list(dirs)
+        bindings, error = _repair_preflight(
+            dirs, options, expected_cas_by_job, expected_correction_by_job)
+        if error:
+            return error
 
+    def resume(client, _sftp, directory):
+        # 无操作标识及修复约束时仍支持旧的三参数调用。
+        kwargs = options | bindings[str(directory)] if guarded else options
+        return submitter.continue_from_contcar(client, prof, directory, **kwargs)
 
-def workdir_lookup(prof, pw, job_id, trust_new):
-    """单作业远程工作目录查询线程体(P1b 认领免手填;PBS qstat -f,Slurm 直接空)。"""
-    try:
-        client, jump = open_client(prof, pw, trust_new=trust_new)
-    except ConnectError as e:
-        if e.needs_trust:
-            return _trust_payload(e, workdir='')
-        raise RuntimeError(str(e))
-    try:
-        wd = submitter.query_workdir(client, prof, str(job_id))
-    finally:
-        close_quiet(client, jump)
-    return {'needs_trust': False, 'workdir': wd}
-
-
-def queue_detail(prof, pw, trust_new):
-    """集群队列全量明细线程体。"""
-    try:
-        client, jump = open_client(prof, pw, trust_new=trust_new)
-    except ConnectError as e:
-        if e.needs_trust:
-            return _trust_payload(e, jobs=[])
-        raise RuntimeError(str(e))
-    try:
-        jobs = submitter.query_queue_detail(client, prof)
-    finally:
-        close_quiet(client, jump)
-    return {'needs_trust': False, 'jobs': jobs}
-
-
-def _sanitize_seg(name: str) -> str:
-    """作业名 → 安全本地目录段:保留 [A-Za-z0-9_.-],其余替换 '_';空则 '_'。"""
-    s = re.sub(r'[^A-Za-z0-9_.-]', '_', str(name or ''))
-    return s or '_'
-
-
-def adopt_scan(prof, pw, trust_new, known_ids, local_root):
-    """一键认领:一次连接完成 队列明细 → 补工作目录 → 逐个落 adopt_external_job。
-
-    known_ids: 已纳管的调度器作业号集合(str);local_root: 本地目录根。
-    对每个 str(job_id) 不在 known_ids 的队列作业:
-      - workdir = job['workdir'] 或(空时)同连接内 submitter.query_workdir(不重连);
-      - 有 workdir → local_dir = local_root/<sanitize(作业名或job_id)>(makedirs)→ 认领;
-      - 查不到 workdir → 标记需手填(交前端走单个认领弹窗)。
-    已纳管作业跳过(不入 results)。返回 {'needs_trust', 'results': [[job_id, ok, msg]]}。
-    """
-    try:
-        client, jump = open_client(prof, pw, trust_new=trust_new)
-    except ConnectError as e:
-        if e.needs_trust:
-            return _trust_payload(e, results=[])
-        raise RuntimeError(str(e))
-    known = {str(k) for k in (known_ids or [])}
-    results = []
-    try:
-        jobs = submitter.query_queue_detail(client, prof)
-        for j in jobs:
-            jid = str(j.get('job_id'))
-            if jid in known:
-                continue                                 # 已纳管:静默跳过
-            workdir = j.get('workdir') or submitter.query_workdir(client, prof, jid)
-            if not workdir:
-                results.append([jid, False, '查不到工作目录,请单个认领手填'])
-                continue
-            seg = _sanitize_seg(j.get('name') or jid)
-            local_dir = os.path.join(local_root, seg)
-            remote_key = posixpath.normpath(str(workdir))
-            # 同名撞车(qstat 常截断作业名):目标目录已属于另一作业则追加 _<jid> 避让,
-            # 否则第二个认领会落到第一个的目录并报第一个的作业号。已属本 jid 则复用(幂等)。
-            if os.path.isdir(local_dir):
-                existing = manifest_mod.load_manifest(local_dir)
-                same_binding = bool(
-                    existing
-                    and str(existing.get('scheduler_job_id') or '') == jid
-                    and str(existing.get('cluster') or '') == str(prof.name)
-                    and posixpath.normpath(str(existing.get('remote_dir') or ''))
-                    == remote_key)
-                if same_binding:
-                    # 台账丢失但本地绑定仍完整时，认领应幂等恢复登记，不能因为
-                    # adopt_external_job 拒绝覆盖已有作业号而制造一个假失败。
-                    try:
-                        from vcstudio.cluster import ledger
-                        ledger.register(local_dir)
-                        results.append([jid, True, f'已纳管（原绑定）→ {local_dir}'])
-                    except _job_errors() as e:
-                        results.append([jid, False, str(e)])
-                    continue
-                # 不同服务器可出现同名、同作业号；后缀必须含 profile，且目标若仍
-                # 被占用就继续编号，绝不能复用另一台服务器的本地目录。
-                profile_seg = _sanitize_seg(getattr(prof, 'name', '') or 'cluster')
-                base = os.path.join(local_root, f'{seg}_{profile_seg}_{jid}')
-                local_dir = base
-                serial = 2
-                while os.path.isdir(local_dir):
-                    bound = manifest_mod.load_manifest(local_dir)
-                    if (bound
-                            and str(bound.get('scheduler_job_id') or '') == jid
-                            and str(bound.get('cluster') or '') == str(prof.name)
-                            and posixpath.normpath(str(bound.get('remote_dir') or ''))
-                            == remote_key):
-                        try:
-                            from vcstudio.cluster import ledger
-                            ledger.register(local_dir)
-                            results.append([jid, True, f'已纳管（原绑定）→ {local_dir}'])
-                        except _job_errors() as e:
-                            results.append([jid, False, str(e)])
-                        local_dir = ''
-                        break
-                    local_dir = f'{base}_{serial}'
-                    serial += 1
-                if not local_dir:
-                    continue
-            try:
-                os.makedirs(local_dir, exist_ok=True)
-                submitter.adopt_external_job(local_dir, prof, jid, workdir,
-                                             name=j.get('name', ''))
-                results.append([jid, True, f'已认领 → {local_dir}'])
-            except _job_errors() as e:
-                results.append([jid, False, str(e)])
-    finally:
-        close_quiet(client, jump)
-    return {'needs_trust': False, 'results': results}
+    return _mutate_batch(prof, pw, dirs, trust_new, 'continue', resume)
 
 
 def tune_batch(prof, pw, job_dir, changes, trust_new, from_contcar=True, *,
                idempotency_key=None):
-    """人工改参续算线程体(单作业；不受自动三轮上限约束)。"""
-    try:
-        client, jump = open_client(prof, pw, trust_new=trust_new)
-    except ConnectError as e:
-        if e.needs_trust:
-            return _trust_payload(e, results=[])
-        raise RuntimeError(str(e))
-    results = []
-    try:
-        sftp = client.open_sftp()
-        try:
-            m = submitter.continue_with_incar_changes(
-                client, sftp, prof, job_dir, changes,
-                max_rounds=None,
-                restart_from_contcar=from_contcar,
-                idempotency_key=idempotency_key)
-            verb = ('已确认改参续算' if m.get('_tune_continue_replayed')
-                    else '已改参重投')
-            results.append((job_dir, True, f"{verb},新作业号 {m['scheduler_job_id']}"))
-        except _job_errors() as e:
-            results.append((job_dir, False, str(e)))
-        sftp.close()
-    finally:
-        close_quiet(client, jump)
-    return {'needs_trust': False, 'results': results}
+    """人工改参续算单个作业，不受自动轮次上限约束。"""
+    def tune(client, sftp, directory):
+        return submitter.continue_with_incar_changes(
+            client, sftp, prof, directory, changes, max_rounds=None,
+            restart_from_contcar=from_contcar, idempotency_key=idempotency_key)
+
+    return _mutate_batch(prof, pw, [job_dir], trust_new, 'tune_continue', tune, use_sftp=True)
 
 
 def refresh_batch(prof, pw, dirs, trust_new):
-    try:
-        client, jump = open_client(prof, pw, trust_new=trust_new)
-    except ConnectError as e:
-        if e.needs_trust:
-            return _trust_payload(e, results=[])
-        raise RuntimeError(str(e))
-    results = []
-    try:
-        scheduler_states, reasons = submitter.query_scheduler(client, prof)
-        for d in dirs:
+    def refresh(client):
+        # 整批共享一份调度器快照。快照查询失败时绝不以空字典推断终态。
+        states, reasons = submitter.query_scheduler(client, prof)
+        results = []
+        for directory in dirs:
             try:
                 submitter.assert_profile_binding(
-                    prof, d, '刷新状态', allow_legacy_read=True)
-                m = submitter.refresh_job(client, prof, d, live_states=scheduler_states,
-                                          terminal_reasons=reasons)
-                note = m['state']
-                res = m.get('results') or {}
-                dgn = res.get('diagnosis') or {}
-                if dgn.get('failure_class') and m['state'] in ('FAILED', 'UNCONVERGED', 'NEEDS_HUMAN'):
-                    note += f" [{dgn['failure_class']}{'·可续算' if dgn.get('restartable') else ''}] {dgn.get('evidence', '')}"
-                live_result = res.get('live') or {}
-                if m['state'] == 'RUNNING':
-                    if live_result.get('warning'):
-                        note += f" ⚠{live_result['warning']}"
-                    elif live_result.get('ionic_steps') is not None:
-                        note += f"({live_result['ionic_steps']} 离子步" + (
-                            f",|F|max={live_result['fmax']}"
-                            if live_result.get('fmax') else '') + ')'
-                e0 = res.get('energy_e0_eV')
-                if e0 is not None:
-                    note += f'(E0={e0:.4f} eV)'
-                results.append((d, note))
-            except _job_errors() as e:
-                results.append((d, f'查询失败:{e}'))
-    finally:
-        close_quiet(client, jump)
-    return {'needs_trust': False, 'results': results}
+                    prof, directory, '刷新状态', allow_legacy_read=True)
+                manifest = submitter.refresh_job(
+                    client, prof, directory, live_states=states, terminal_reasons=reasons)
+                note = refresh_note(manifest)
+            except _job_errors() as exc:
+                note = f'查询失败:{str(exc) or type(exc).__name__}'
+            results.append((directory, note))
+        return {'needs_trust': False, 'results': results}
+
+    return _connected(prof, pw, trust_new, refresh)
+
+
+def workdir_lookup(prof, pw, job_id, trust_new):
+    """单作业远程工作目录查询。"""
+    def lookup(client):
+        return {'needs_trust': False, 'workdir': submitter.query_workdir(client, prof, str(job_id))}
+
+    return _connected(prof, pw, trust_new, lookup, workdir='')
+
+
+def queue_detail(prof, pw, trust_new):
+    """集群队列全量明细。"""
+    def query(client):
+        return {'needs_trust': False, 'jobs': submitter.query_queue_detail(client, prof)}
+
+    return _connected(prof, pw, trust_new, query, jobs=[])
+
+
+def _sanitize_seg(name: str) -> str:
+    """作业名 → 本地目录段，保留字母、数字和 _.-。"""
+    return re.sub(r'[^A-Za-z0-9_.-]', '_', str(name or '')) or '_'
+
+
+def _adopt_one(client, prof, job, jid, local_root):
+    workdir = job.get('workdir') or submitter.query_workdir(client, prof, jid)
+    if not workdir:
+        raise ValueError('查不到工作目录,请单个认领手填')
+
+    seg = _sanitize_seg(job.get('name') or jid)
+    local_dir = os.path.join(local_root, seg)
+    remote_key = posixpath.normpath(str(workdir))
+    # 同名或跨服务器撞号时依次尝试带服务器和作业号的后缀，再追加序号。
+    profile_seg = _sanitize_seg(getattr(prof, 'name', '') or 'cluster')
+    base = os.path.join(local_root, f'{seg}_{profile_seg}_{jid}')
+    serial = 1
+    while os.path.isdir(local_dir):
+        bound = manifest_mod.load_manifest(local_dir)
+        if (bound
+                and str(bound.get('scheduler_job_id') or '') == jid
+                and str(bound.get('cluster') or '') == str(prof.name)
+                and posixpath.normpath(str(bound.get('remote_dir') or '')) == remote_key):
+            # 台账丢失时只恢复完全相同的绑定，不再次认领。
+            from vcstudio.cluster import ledger
+
+            ledger.register(local_dir)
+            return f'已纳管（原绑定）→ {local_dir}'
+        local_dir = base if serial == 1 else f'{base}_{serial}'
+        serial += 1
+
+    os.makedirs(local_dir, exist_ok=True)
+    submitter.adopt_external_job(local_dir, prof, jid, workdir, name=job.get('name', ''))
+    return f'已认领 → {local_dir}'
+
+
+def adopt_scan(prof, pw, trust_new, known_ids, local_root):
+    """一次连接完成队列查询、补工作目录与认领。已纳管作业不入结果。"""
+    known = {str(k) for k in (known_ids or [])}
+
+    def scan(client):
+        results = []
+        for job in submitter.query_queue_detail(client, prof):
+            jid = ''
+            try:
+                jid = str(job.get('job_id') or '')
+                if jid in known:
+                    continue
+                if not jid:
+                    raise ValueError('认领作业需要非空调度器作业号')
+                msg = _adopt_one(client, prof, job, jid, local_root)
+            except _job_errors() as exc:
+                results.append([jid, False, str(exc) or type(exc).__name__])
+            else:
+                results.append([jid, True, msg])
+        return {'needs_trust': False, 'results': results}
+
+    return _connected(prof, pw, trust_new, scan)
+
+
+def _cancel_snapshot(jobs, expected_targets=None, *, provider=manifest_mod):
+    """Freeze the complete selection before even the first connection or mutation."""
+    frozen = []
+    seen = set()
+    for directory in jobs:
+        key = submitter._canonical_job_dir(directory)
+        if key in seen:
+            raise ValueError('取消目标包含重复的作业目录，请重新选择')
+        seen.add(key)
+        if expected_targets is not None:
+            job_id, attempt_id = expected_targets[directory]
+            if (not isinstance(job_id, str) or not submitter.valid_scheduler_job_id(job_id)
+                    or not isinstance(attempt_id, str)
+                    or not re.fullmatch(r'[0-9a-f]{64}', attempt_id)):
+                raise ValueError('取消目标缺少有效的作业号或代次')
+            frozen.append((directory, job_id, attempt_id, None))
+            continue
+        job_id = ''
+        try:
+            manifest = provider.load_manifest(directory)
+            job_id = str((manifest or {}).get('scheduler_job_id') or '')
+            if not job_id:
+                raise ValueError('无 job.yaml 或缺 scheduler_job_id,无法取消')
+            attempt_id = submitter.public_attempt_id(manifest)
+            if not attempt_id:
+                raise ValueError('无法核实作业代次，请刷新后重新确认')
+        except _job_errors() as exc:
+            frozen.append((directory, job_id, '', exc))
+        else:
+            frozen.append((directory, job_id, attempt_id, None))
+    job_ids = [jid for _, jid, _, error in frozen if error is None]
+    if len(set(job_ids)) != len(job_ids):
+        raise ValueError('取消目标包含重复的调度器作业号，请刷新后重新选择')
+    return tuple(frozen)
 
 
 def cancel_batch(profile, jobs, *, password=None, trust_new=False,
-                 idempotency_key=None):
-    """批量取消作业线程体:逐作业 qdel/scancel + 回写 manifest 状态。
-
-    jobs:作业目录列表(每目录 job.yaml 的 scheduler_job_id 提供调度器作业号)。复用
-    submit/refresh 同一 open_client 连接模式;单作业失败(缺作业号/取消命令报错)只失败
-    该条,不打断整批。取消命令走 run_cmd(check=True),调度器退出码非零(如作业已不存在/
-    无权限)记为该条 failed 并透传调度器文案。
-
-    状态回写:manifest.VALID_STATES 无 'CANCELLED',按裁决改写 FAILED + note '用户取消'
-    (绝不发明 manifest 不认的状态)。
-
-    返回 {'ok', 'cancelled':[job_id], 'failed':[{'job_id','reason'}], 'error', 'needs_trust'}。
-    调度器不支持/连接失败 → ok=False + error;needs_trust 供前端可信任重试。
-    """
+                 idempotency_key=None, expected_targets=None, _legacy_snapshot=None):
+    """按原作业号逐条取消。普通单项失败写入 failed，连接失败直接返回 error。"""
     out = {'ok': False, 'cancelled': [], 'failed': [], 'error': None,
            'needs_trust': False}
     try:
-        get_dialect(profile.scheduler)                # 不支持的调度器早失败(绝不静默)
-    except ValueError as e:
-        out['error'] = str(e)
+        get_dialect(profile.scheduler)
+        if _legacy_snapshot is None:
+            frozen = _cancel_snapshot(jobs, expected_targets)
+        else:
+            frozen = _legacy_snapshot
+            if expected_targets is not None or [row[0] for row in frozen] != list(jobs):
+                raise ValueError('取消目标与已确认的目录不一致')
+    except _INPUT_ERRORS as exc:
+        out['error'] = str(exc)
+        return out
+    cancel = submitter.cancel_job
+    try:
+        parameters = inspect.signature(cancel).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    checks_generation = all(
+        name in parameters and parameters[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for name in ('expected_job_id', 'expected_attempt_id'))
+    accepts_options = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    if expected_targets is not None and not checks_generation:
+        out.update(code='incompatible_cancel_adapter',
+                   error='取消适配器不支持作业代次核对，已阻止本次操作')
         return out
     try:
         client, jump = open_client(profile, password, trust_new=trust_new)
-    except ConnectError as e:
-        out['error'] = str(e)
-        out['needs_trust'] = e.needs_trust
-        if e.needs_trust:
-            out.update({
-                'fingerprint': getattr(e, 'fingerprint', ''),
-                'algorithm': getattr(e, 'algorithm', ''),
-                'host': getattr(e, 'host', ''),
-            })
+    except ConnectError as exc:
+        out.update(error=str(exc), needs_trust=exc.needs_trust)
+        if exc.needs_trust:
+            out.update(_host_evidence(exc))
         return out
 
-    busy_count = 0
-    recovery_count = 0
-    recovery_job_ids = []
+    failures = BatchFailures()
+    options = {'idempotency_key': idempotency_key} if idempotency_key else {}
     try:
-        for d in jobs:
-            m = manifest_mod.load_manifest(d)
-            jid = str((m or {}).get('scheduler_job_id') or '')
-            if not m or not jid:
-                out['failed'].append(
-                    {'job_id': jid or str(d),
-                     'reason': '无 job.yaml 或缺 scheduler_job_id,无法取消'})
+        for index, (directory, jid, attempt_id, error) in enumerate(frozen):
+            if error is not None:
+                out['failed'].append({'job_id': jid or str(directory),
+                                      'reason': failures.record(index, error)})
                 continue
             try:
-                if idempotency_key:
-                    result = submitter.cancel_job(
-                        client, profile, d, idempotency_key=idempotency_key,
-                        expected_job_id=jid)
-                else:
-                    result = submitter.cancel_job(
-                        client, profile, d, expected_job_id=jid)
-                cancelled_id = str(result.get('_cancelled_job_id') or jid)
+                if checks_generation or accepts_options:
+                    options['expected_attempt_id'] = attempt_id
+                result = cancel(client, profile, directory, expected_job_id=jid, **options)
+                cancelled_id, replayed = cancellation_result(
+                    result, jid, attempt_id=attempt_id if checks_generation else None)
                 out['cancelled'].append(cancelled_id)
-                if result.get('_cancel_replayed'):
+                if replayed:
                     out.setdefault('replayed', []).append(cancelled_id)
-            except submitter.JobOperationBusy as e:
-                busy_count += 1
-                out['failed'].append({'job_id': jid, 'reason': str(e)})
-            except submitter.UnknownRemoteJobOperation as e:
-                recovery_count += 1
-                if e.scheduler_job_id:
-                    recovery_job_ids.append(e.scheduler_job_id)
-                out['failed'].append({'job_id': jid, 'reason': str(e)})
-            except _job_errors() as e:
-                out['failed'].append({'job_id': jid, 'reason': str(e)})
+            except _job_errors() as exc:
+                out['failed'].append({'job_id': jid or str(directory),
+                                      'reason': failures.record(index, exc)})
     finally:
         close_quiet(client, jump)
-    out['ok'] = not (busy_count or recovery_count)
-    if busy_count:
-        out.update({
-            'busy': True, 'code': 'job_busy', 'busy_count': busy_count,
-        })
-    if recovery_count:
-        out.update({
-            'code': 'unknown_remote_job_operation',
-            'requires_manual_recovery': True,
-            'recovery_count': recovery_count,
-        })
-        if recovery_job_ids:
-            out['scheduler_job_ids'] = recovery_job_ids
-    return out
+    out['ok'] = not out['failed']
+    return failures.apply(out)

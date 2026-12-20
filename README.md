@@ -14,7 +14,7 @@ The deterministic core runs locally and over user-configured SSH connections. Ex
 
 ## 当前工作台
 
-默认 Web 工作台有 7 个一级区域、32 个语义路由。实现上复用 11 个普通物理页面，并将 AI Assistant 作为 drawer 打开；“路由数”不等于“HTML 页面数”。
+默认 Web 工作台有 7 个一级区域、35 个语义路由，复用 12 个工作台页面。AI Assistant 在抽屉中打开。按 **Ctrl+K** 可用中英文名称搜索当前模式下可用的页面和已登记项目。同名项目会附上 ID 末八位，也可用这段标识查找。
 
 | 一级区域 | 当前用途 |
 |---|---|
@@ -27,6 +27,13 @@ The deterministic core runs locally and over user-configured SSH connections. Ex
 | Environment | 集群、本机运行器、依赖、数据路径、模板与设置 |
 
 全局项目上下文贯穿 Prepare、Run、Analyze 和 Publish。深链接、未保存状态与当前工作模式均显式处理；界面切换不会把显示层状态写成科学事实。
+
+### 从首页追踪一次计算
+
+1. 在首页点击“需处理”，查看失败、未收敛和需要人工检查的作业。点击最近活动只定位对应记录，不会自动勾选。
+2. 在项目概览查看完成进度和下一步操作。进入“项目运行”后，台账按项目 ID 筛选。同名项目分别显示。点击“查看全部作业”返回全局台账。
+3. 在“成员与结果”检查 ΔE 和方法一致性。在分析页搜索所需分析方法，在发布页按版本号、日期或哈希查找历史报告，并选择基准版本比较。
+4. 在首页打开“用量明细”，查看近 7、30 或 90 天的核时估算。缺少可靠计时或核数的记录单独列出。批次累计估算和剩余预算使用整个批次的口径。
 
 ### 已实现的 Web 工作流与边界
 
@@ -51,7 +58,7 @@ The deterministic core runs locally and over user-configured SSH connections. Ex
 Windows 打包版可直接启动 `dist\VASP Catalyst Studio.exe`。从源码启动默认 Web 工作台：
 
 ```powershell
-pip install -e ".[dev]"
+python -m pip install -e ".[gui,charts,mol,docs]"
 vcs gui
 # 等价的模块入口
 python -m vcstudio.gui_web
@@ -69,6 +76,16 @@ python -m vcstudio.gui_web
 ```powershell
 vcs gen --poscar POSCAR --incar my.incar --calc-type slab -o results/job1
 ```
+
+用 `vcs status` 只读检查本地台账或指定的作业目录。该命令不查询调度器，`DONE` 只表示作业状态。
+
+```powershell
+vcs status --state FAILED --state UNCONVERGED --state NEEDS_HUMAN
+vcs status --project Pt --name OH --json
+vcs status --job-dir results/job1 --json
+```
+
+退出码 0 表示读取完整，1 表示部分记录不可读，2 表示参数错误。自动化脚本可检查 JSON 中的 `matched`、`counts` 和 `unreadable`。
 
 POTCAR/PAW 数据受许可证约束，本仓库不分发。无集群、无 VASP 时可使用 [离线快速示例](examples/quickstart/README.md) 和 [合成分析链示例](examples/offline_analysis/README.md) 验证结构与软件流程；合成示例不构成真实科学验证。
 
@@ -119,7 +136,7 @@ Multiwfn 的当前注册表包含 14 个分析入口；UI 菜单以该注册表�
 
 ## 跨项目 Research Explorer
 
-Home 与 Project 复用同一个 Research Explorer 组件，不新增第 33 个语义路由。后端从项目注册表、
+Home 与 Project 共享跨项目检索，首次展开时加载。后端从项目注册表、
 `project.yaml`、每个成员的 `job.yaml`、manifest 结果与 validation 记录构建内存索引；索引可随时
 重建，不会回写上述文件，也不会替代它们成为第二事实源。
 
@@ -180,11 +197,18 @@ Project 与 Publish 还提供项目级 Research Notebook。journal 使用项目�
 
 LLM 可用于结果解读、论文方法段抽取和对话辅助。它不能修改作业科学状态、绕过 `completed/validated/accepted`、写入 accepted、替代 ValidationResult、提交或取消 HPC 作业。对话中的“停止回复”只停止当前模型响应。
 
-## 测试与当前证据
+## 开发与验证
 
 ```powershell
-python -m pytest
+python -m pip install -e ".[dev,gui,charts,mol,docs]"
+python -m pip check
+python -m ruff check vcstudio tests packaging
+python -m pytest -q -p no:cacheprovider --cov=vcstudio --cov-fail-under=60
 ```
+
+前端行为测试使用 Node.js。Windows 单文件打包另需 `packaging` 扩展，运行 `python packaging/build_exe.py --full`。构建后可执行 `--healthcheck` 的 `full` 和 `journey` 两种检查。具体步骤见[重构与验证指南](docs/workbench-refactor.md)。
+
+### 历史验证记录
 
 2026-08-13 的本地最终门禁已实际运行：免缓存完整 `python -m pytest` 为 **3658 passed、5 skipped**，330.80 秒内出现 **15 条 ASE/NumPy 上游弃用警告**；全仓 Ruff、actionlint 与 23 个第一方 JavaScript 文件的 `node --check` 均通过。PyInstaller `--full` 单文件构建成功，最终 EXE 为 **113,586,017 bytes（108.32 MiB）**，SHA-256 为 `bcadc9046685c62cf1a9157d0ceba49b131190184dbe30073ce4189ec6817e2d`。
 
@@ -222,7 +246,8 @@ vcstudio/
   engines/        VASP 主引擎与受限 CP2K/Gaussian/CASTEP 适配器
   external/       Multiwfn、VMD、Origin、POV-Ray 等适配器
   molbuild/       分子输入、RDKit/DECIMER 边界
-  gui_web/        当前默认 Web 工作台
+  gui_web/        Web 工作台入口、bridge/ 业务接口与 assets/ 离线资源
+  cli/            输入生成、本地状态查询和 GUI 启动命令
   gui/            legacy Tkinter 四页界面
   shared/         manifest、配置、凭据与 i18n
 tests/             自动化测试

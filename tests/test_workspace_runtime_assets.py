@@ -119,6 +119,9 @@ global.document = {
     const items = documentListeners.get(name) || [];
     items.push(callback); documentListeners.set(name, items);
   },
+  removeEventListener(name, callback) {
+    documentListeners.set(name, (documentListeners.get(name) || []).filter(fn => fn !== callback));
+  },
   dispatchEvent(event) {
     trace.events.push({ type: event.type, detail: event.detail });
     for (const callback of documentListeners.get(event.type) || []) callback(event);
@@ -244,6 +247,41 @@ def _run_node(body: str, *assets: str) -> None:
         f"Node runtime regression failed\nstdout:\n{completed.stdout}"
         f"\nstderr:\n{completed.stderr}"
     )
+
+
+def test_header_tracks_partial_outage_recovery_and_ignores_an_older_context_read():
+    _run_node(r"""
+const picker = element('workspace-project');
+const stage = element('workspace-stage');
+const pending = deferred();
+VCS.call = async method => method === 'workspace_context' ? pending.promise : {};
+loadAsset(process.argv[1]);
+const seam = window.__VCS_WORKSPACE_TEST__;
+const original = {id:'project-a',project_id:'project-a',name:'Alpha',stage:'submit'};
+seam.configure({projectRows:[original],projectId:'project-a'});
+const oldRead = VCS.workspace.refresh();
+const send = (status,projects) => document.dispatchEvent(new CustomEvent(
+  'vcs:project-listing',{detail:{status,projects}}));
+send('unavailable',[]);
+assert.equal(stage.textContent,'数据暂不可用');
+assert.equal(picker.value,'');
+assert.ok(picker.disabled);
+assert.equal(seam.snapshot().selected_project,null);
+pending.resolve({ok:true,schema:'vcstudio.workspace-context/v1',authority_id:'a'.repeat(32),
+    state_revision:1, restore:{}, selection:{project_id:original.id,route_hash:'#/home'},
+    projects:[original]});
+await oldRead;
+assert.equal(seam.snapshot().selected_project,null);
+assert.equal(seam.snapshot().state.project_id,original.id);
+send('degraded',[{project_id:'project-b',name:'Beta'}]);
+assert.equal(picker.value,'');
+assert.equal(picker.disabled,false);
+assert.ok(!picker.innerHTML.includes('Alpha'));
+send('ready',[{...original,stage:'monitor'}]);
+assert.equal(picker.value,original.id);
+assert.equal(seam.snapshot().selected_project.stage,'monitor');
+assert.equal(seam.snapshot().state.project_id,original.id);
+""", str(ASSETS / 'workspace.js'))
 
 
 def test_project_callback_false_does_not_commit_shell_history_or_event():
@@ -865,6 +903,39 @@ assert.ok(!trace.focus.includes('page-heading'), 'heading focus must not steal e
 """,
         str(ASSETS / "workspace.js"),
     )
+
+
+def test_hidden_webview_completes_navigation_without_waiting_for_a_paint():
+    _run_node(
+        r"""
+loadAsset(process.argv[1]);
+const seam = window.__VCS_WORKSPACE_TEST__;
+const route = seam.parseRoute('#/home');
+const apply = () => seam.applyRoute(route, {persist:false,source:'runtime-test'});
+let count = 0;
+document.hidden = true;
+const hidden = apply().then(result=>{count++;return result;});
+await waitFor(()=>count===1,'a hidden WebView cannot paint');
+assert.equal((await hidden).ok,true);
+assert.equal(trace.raf.length,0);
+document.hidden = false;
+const minimized = apply().then(result=>{count++;return result;});
+await waitFor(()=>trace.raf.length===1);
+window.cancelAnimationFrame = id => trace.raf.splice(id-1,1);
+document.hidden = true;
+document.dispatchEvent(new Event('visibilitychange'));
+await waitFor(()=>count===2,'minimizing must release the navigation queue');
+assert.equal((await minimized).ok,true);
+assert.equal(trace.raf.length,0);
+assert.deepEqual(documentListeners.get('visibilitychange'),[]);
+document.hidden = false;
+const foreground = apply();
+await waitFor(()=>trace.raf.length===1);
+trace.raf.shift()();
+assert.equal((await foreground).ok,true);
+assert.deepEqual(documentListeners.get('visibilitychange'),[]);
+assert.equal(trace.events.filter(e=>e.type==='vcs:route').length,3);
+""", str(ASSETS / 'workspace.js'))
 
 
 def test_runtime_test_seams_are_absent_without_explicit_guard():

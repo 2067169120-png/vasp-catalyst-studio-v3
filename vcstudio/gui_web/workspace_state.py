@@ -228,6 +228,8 @@ def _parse_route_hash(route_hash: str) -> tuple[str, set[str]]:
     head = segments[0]
     if segments == ["home"]:
         return route_result("home", {"home"})
+    if segments == ["analyze", "wavefunction"]:
+        return route_result("analyze", {"analyze-wavefunction"})
     if head == "projects":
         if len(segments) == 1:
             return route_result("project", {"project-overview"})
@@ -263,7 +265,7 @@ def _parse_route_hash(route_hash: str) -> tuple[str, set[str]]:
     if segments == ["jobs"]:
         query_values = dict(query_pairs)
         if query_values.get("status") not in {
-                None, "queue", "run", "need", "done", "fail"}:
+                None, "queue", "run", "need", "done", "fail", "attention"}:
             raise WorkspaceStateError(
                 "preferences.route.hash has an unsupported job status filter")
         return route_result("run", {"run-jobs"}, {"status", "cluster"})

@@ -105,8 +105,8 @@ def test_dashboard_routes_inputs_and_results_to_distinct_guided_flows():
     assert 'submit_inputs:' in js and 'openInputsSubmit]' in js
     assert 'ACTIONS[b.dataset.action]' in js
     assert 'window.Project.openImport();' in js
-    assert "const card = $('quick-submit-card')" in js
-    assert "const first = $('qs-add-dir')" in js
+    assert "source:'dashboard-submit-inputs', focusSelector:'#qs-add-dir'" in js
+    assert 'head.click()' not in js
     assert "openImport('inputs')" not in js
     assert "openImport('results')" not in js
 

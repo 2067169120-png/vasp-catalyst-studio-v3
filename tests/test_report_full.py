@@ -409,7 +409,8 @@ def test_species_reference_report_contains_energy_source_provenance_and_formula(
     html = out.read_text(encoding='utf-8')
     assert '逐物种参考能与溯源' in html
     assert 'Li2S8' in html and '-38.072771' in html and 'OSZICAR:E0' in html
-    assert '/original/Li2S8' in html and 'aaaaaaaaaaaa…' in html
+    assert '/original/Li2S8' not in html and str(ref_job) not in html
+    assert '<td>Li2S8</td>' in html and 'mol_Li2S8' in html and 'aaaaaaaaaaaa…' in html
     assert '吸附能逐项核算' in html
     assert '参考状态' in html and 'DONE' in html
     assert html.count('-38.072771') >= 2 and '-38.0727710000' in html

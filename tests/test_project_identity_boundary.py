@@ -479,7 +479,8 @@ def test_registry_errors_are_projected_without_private_path(tmp_path):
     result = Api(adsorption_mod=adsorption).proj_list()
 
     assert result == {
-        "projects": [], "error": "The registered project list is unavailable."}
+        "projects": [], "status": "unavailable",
+        "error": "The registered project list is unavailable."}
     assert secret not in json.dumps(result, ensure_ascii=False)
 
 

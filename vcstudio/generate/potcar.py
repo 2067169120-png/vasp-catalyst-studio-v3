@@ -7,8 +7,10 @@ lib_root 缺省时从 vcstudio.shared.config 读本地库根。新增 max_enmax(
 """
 from __future__ import annotations
 
+import math
 import os
 import re
+from dataclasses import dataclass, field
 
 from vcstudio.shared.config import get_potcar_lib_root
 
@@ -60,7 +62,10 @@ POTCAR_VARIANT = {
     'Ce': 'Ce',        # 273.0
 }
 
-_ENMAX_RE = re.compile(r'ENMAX\s*=\s*([0-9.]+)')
+_HEADER_SIZE = 4096
+_ENMAX_RE = re.compile(r'(?:^|;)[ \t]*ENMAX[ \t]*=[ \t]*([^;\s]*)', re.MULTILINE)
+_TITEL_RE = re.compile(r'^[ \t]*TITEL[ \t]*=[ \t]*([^;\r\n]*)', re.MULTILINE)
+_NUMBER_RE = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[EeDd][+-]?[0-9]+)?')
 
 
 class PotcarError(Exception):
@@ -88,81 +93,99 @@ def variant(element: str) -> str:
         ) from None
 
 
-def read_enmax(variant_name: str, lib_root: str | None = None) -> float:
-    """从 ``{lib_root}/{variant_name}/POTCAR`` 读取 ENMAX(eV)。
-
-    variant_name 是变体目录名(如 'Ta_pv'),不是元素符号。
-    文件缺失或无 ENMAX 行 → PotcarError。lib_root 缺省从 config 读。
-    """
-    root = _resolve_root(lib_root)
+def _read_variant(root, variant_name, *, header_only):
     path = os.path.join(root, variant_name, 'POTCAR')
     try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            head = f.read(4096)  # ENMAX 在文件头部
-    except FileNotFoundError:
-        raise PotcarError(f'POTCAR 不存在: {path}')
-    m = _ENMAX_RE.search(head)
-    if not m:
+        # 文本流可能预读正文。预览只检查返回的文件头，完整拼接严格解码，绝不替换坏字节。
+        errors = 'surrogateescape' if header_only else 'strict'
+        with open(path, 'r', encoding='utf-8', errors=errors) as handle:
+            text = handle.read(_HEADER_SIZE + 1) if header_only else handle.read()
+    except FileNotFoundError as exc:
+        raise PotcarError(f'POTCAR 不存在: {path}') from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PotcarError(f'无法读取 UTF-8 POTCAR: {path}') from exc
+    # 预览和拼接只解析头部完整行，避免把边界截断的数值前缀当成 ENMAX。
+    header = text if len(text) <= _HEADER_SIZE else text[:_HEADER_SIZE].rpartition('\n')[0]
+    if header_only and re.search(r'[\udc80-\udcff]', header):
+        raise PotcarError(f'无法读取 UTF-8 POTCAR: {path}')
+    header = header.removeprefix('\ufeff')
+    match = _ENMAX_RE.search(re.sub(r'[#!][^\n]*', '', header))
+    if not match:
         raise PotcarError(f'POTCAR 缺 ENMAX 行: {path}')
-    return float(m.group(1))
+    try:
+        token = match.group(1)
+        if not _NUMBER_RE.fullmatch(token):
+            raise ValueError
+        enmax = float(token.replace('D', 'E').replace('d', 'e'))
+        if not math.isfinite(enmax) or enmax <= 0:
+            raise ValueError
+    except ValueError as exc:
+        raise PotcarError(f'POTCAR ENMAX 无效: {path}') from exc
+    title = _TITEL_RE.search(header)
+    return text, enmax, title.group(1).strip() if title else ''
 
 
-_TITEL_RE = re.compile(r'TITEL\s*=\s*(.+)')
+def read_enmax(variant_name: str, lib_root: str | None = None) -> float:
+    """从 PAW 变体文件头读取 ENMAX (eV)，不加载整份赝势。"""
+    return _read_variant(_resolve_root(lib_root), variant_name, header_only=True)[1]
+
+
+@dataclass(frozen=True)
+class PotcarBundle:
+    """一次构建的本地快照。正文不进入 repr、返回给界面的字典或 manifest。"""
+
+    text: str = field(repr=False)
+    provenance: list[dict]
+
+    @property
+    def max_enmax(self) -> float:
+        return max(row['enmax'] for row in self.provenance)
+
+    def checked_text(self, encut: float) -> str:
+        if not math.isfinite(encut) or encut <= 0:
+            raise PotcarError('ENCUT 必须是正有限数')
+        for row in self.provenance:
+            if row['enmax'] > encut:
+                raise PotcarError(
+                    f"{row['element']}({row['variant']}) ENMAX={row['enmax']} 超过 ENCUT={encut:g};"
+                    '换低价电子变体或提高 ENCUT'
+                )
+        return self.text
+
+
+def _load_bundle(elements, lib_root, overrides, *, header_only):
+    root = _resolve_root(lib_root)
+    loaded = {}
+    chunks = []
+    records = []
+    for element in elements:
+        name = (overrides or {}).get(element) or variant(element)
+        if name not in loaded:
+            loaded[name] = _read_variant(root, name, header_only=header_only)
+        text, enmax, titel = loaded[name]
+        if not header_only:
+            chunks.append(text)
+        records.append({'element': element, 'variant': name, 'titel': titel, 'enmax': enmax})
+    return PotcarBundle(''.join(chunks), records)
+
+
+def load_potcar_bundle(elements: list, lib_root: str | None = None) -> PotcarBundle:
+    """每个变体只读一次，按 POSCAR 的顺序拼接，并从同一份文件提取溯源。"""
+    return _load_bundle(elements, lib_root, None, header_only=False)
 
 
 def potcar_provenance(elements: list, lib_root: str | None = None,
                       _force_variant: dict | None = None) -> list:
-    """赝势身份溯源:按物种顺序返回 [{'element','variant','titel','enmax'}]。
-
-    发刊级 provenance(审查#2):方法学论文必须能回答"用的哪套 POTCAR"——
-    TITEL 行(如 'PAW_PBE Ta_pv 07Sep2000')+ ENMAX 落入 job.yaml,结果永远可追。
-    与 build_potcar 同源读库;文件缺失/缺行 → PotcarError(绝不静默)。
-    """
-    root = _resolve_root(lib_root)
-    override = _force_variant or {}
-    out = []
-    for el in elements:
-        v = override.get(el) or variant(el)
-        path = os.path.join(root, v, 'POTCAR')
-        try:
-            with open(path, 'r', encoding='utf-8', errors='replace') as f:
-                head = f.read(4096)
-        except FileNotFoundError:
-            raise PotcarError(f'POTCAR 不存在: {path}')
-        tm = _TITEL_RE.search(head)
-        em = _ENMAX_RE.search(head)
-        if not em:
-            raise PotcarError(f'POTCAR 缺 ENMAX 行: {path}')
-        out.append({'element': el, 'variant': v,
-                    'titel': tm.group(1).strip() if tm else '',
-                    'enmax': float(em.group(1))})
-    return out
+    """独立预览仅读文件头，返回有序的 element / variant / titel / enmax 记录。"""
+    return _load_bundle(elements, lib_root, _force_variant, header_only=True).provenance
 
 
 def build_potcar(elements: list, encut: int = 400,
                  lib_root: str | None = None,
                  _force_variant: dict | None = None) -> str:
-    """按 elements 物种顺序拼接本地 PAW_PBE POTCAR,返回拼接文本。
-
-    - 变体由 POTCAR_VARIANT 决定(``_force_variant`` 仅供测试覆盖)。
-    - 每个变体校验存在且 ENMAX ≤ encut;任一不满足 → PotcarError(绝不静默)。
-    - elements 必须为 POSCAR 物种顺序。lib_root 缺省从 config 读。
-    """
-    root = _resolve_root(lib_root)
-    override = _force_variant or {}
-    chunks: list = []
-    for el in elements:
-        v = override.get(el) or variant(el)
-        enmax = read_enmax(v, root)
-        if enmax > encut:
-            raise PotcarError(
-                f'{el}({v}) ENMAX={enmax} 超过 ENCUT={encut};'
-                f'换低价电子变体或提高 ENCUT'
-            )
-        path = os.path.join(root, v, 'POTCAR')
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            chunks.append(f.read())
-    return ''.join(chunks)
+    """按物种顺序拼接本地 PAW_PBE POTCAR，并校验每个变体的 ENMAX。"""
+    bundle = _load_bundle(elements, lib_root, _force_variant, header_only=False)
+    return bundle.checked_text(encut)
 
 
 def max_enmax(elements: list, lib_root: str | None = None) -> float:

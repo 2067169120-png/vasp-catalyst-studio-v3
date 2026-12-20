@@ -18,6 +18,7 @@
 
   const State = {
     presets: [], categories: [], categoriesEn: [], projects: [], reactions: [], current: null,
+    projectGeneration: 0,
   };
 
   function localized(record, field) {
@@ -29,9 +30,11 @@
   }
 
   // ── 项目下拉(数据来源) ──
-  async function loadProjects() {
+  async function loadProjects(preferredId) {
+    const generation = ++State.projectGeneration;
     const sel = $('fig-project');
     const r = await VCS.call('proj_list');
+    if (generation !== State.projectGeneration) return;
     State.projects = ((r && r.projects) || [])
       .filter(project => String(project.project_id || '').trim())
       .map(project => ({
@@ -41,8 +44,13 @@
           ? Object.assign({}, project.counts) : {},
         n_members: Number(project.n_members || 0),
       }));
+    renderProjects(typeof preferredId === 'string' ? preferredId : sel && sel.value);
+  }
+
+  function renderProjects(preferredId) {
+    const sel = $('fig-project');
     if (!sel) return;
-    const prev = sel.value;
+    const prev = preferredId || sel.value;
     sel.innerHTML = '';
     if (!State.projects.length) {
       const o = document.createElement('option');
@@ -50,16 +58,19 @@
       sel.appendChild(o);
       return;
     }
+    const labels = VCS.workspace?.projectLabels?.(State.projects);
     State.projects.forEach(p => {
       const o = document.createElement('option');
       o.value = p.project_id;
+      const name = p.name || tr('common.unnamed', '(未命名)');
       o.textContent = tr('figures.project.option', '{name}（{count} 成员）', {
-        name: p.name || tr('common.unnamed', '(未命名)'),
+        name: labels?.get(p.project_id) || `${name} · ${p.project_id}`,
         count: p.counts && p.counts.members != null ? p.counts.members : p.n_members,
       });
+      o.setAttribute('data-i18n-raw', '');
       sel.appendChild(o);
     });
-    if (State.projects.some(p => p.project_id === prev)) sel.value = prev;
+    if (prev) sel.value = State.projects.some(p => p.project_id === prev) ? prev : '';
   }
 
   async function loadReactions() {
@@ -227,18 +238,21 @@
     const gn = $('fig-drawer-gen'); if (gn) gn.addEventListener('click', generate);
     await loadReactions();
     await loadGallery();
-    await loadProjects();
   }
 
   document.addEventListener('vcs:page', e => {
-    if (e.detail && e.detail.page === 'figures') { init(); loadProjects(); }
+    if (e.detail && e.detail.page === 'figures') {
+      init();
+      const ws = VCS.workspace && VCS.workspace.state;
+      loadProjects(ws && ws.project_id);
+    }
   });
   // 场景切换时重渲画廊(图型白名单变化)
   document.addEventListener('vcs:scenario', () => { if (State.presets.length) renderGallery(); });
   document.addEventListener('vcs:language', () => {
     if (State.presets.length) renderGallery();
     if (State.current && !$('fig-drawer').hidden) openDrawer(State.current.key);
-    loadProjects();
+    if (inited) renderProjects();
   });
 
   window.Figures = { reload: loadProjects };

@@ -71,7 +71,7 @@ def _source_evidence(item):
 
 
 def _disable_registries(monkeypatch):
-    monkeypatch.setattr(adsorption.ledger, 'register', lambda _path: None)
+    monkeypatch.setattr(adsorption.ledger, 'register_many', lambda _paths: [])
     monkeypatch.setattr(adsorption, 'register_project', lambda _path: True)
 
 
